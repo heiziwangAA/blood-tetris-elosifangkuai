@@ -1,0 +1,157 @@
+namespace tetris
+
+priv fn gravity_ns(game: Game) -> u64 {
+    gravity_ms(game) * 1_000_000
+}
+
+priv fn new_game(now: u64) -> Game {
+    Game.new(now ^ 0x9E37_79B9_7F4A_7C15)
+}
+
+priv fn print_notty() needs { std.sys.Stdio } {
+    // Best-effort hint; there is nowhere else to report a closed stdout.
+    let _ = std.sys.Stdio.write_out("BLOOD 俄罗斯方块需要在交互式终端中运行（例如 Windows Terminal 或 PowerShell）。\n") ?? ()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+        let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: true, probes: true })
+        if !host.is_tty() {
+            let _ = terminal.Host.close(move host)
+            print_notty()
+            return 1
+        }
+
+        let initial_best: u64 = load_best()
+        let best: u64 = initial_best
+
+        let ws = host.size()
+        let cols: u16 = if ws.ws_col == 0 { 80 } else { ws.ws_col }
+        let rows: u16 = if ws.ws_row == 0 { 24 } else { ws.ws_row }
+        let caps = terminal.caps_from_env()
+        // Pieces are distinguished by colour, so a NO_COLOR / TERM=dumb
+        // environment must not downgrade the board to monochrome.
+        let depth: terminal.ColorDepth = if caps.color == terminal.ColorDepth.Mono {
+            terminal.ColorDepth.Truecolor
+        } else {
+            caps.color
+        }
+        let screen = terminal.Screen.new(terminal.Look {
+            theme: ui.tokens.Theme.Dark,
+            depth,
+        }, cols, rows)
+
+        let start_now: u64 = host.now()
+        let game: Game = new_game(start_now)
+        // A window too small to show the board starts paused so nothing falls
+        // unseen while the user is still resizing it.
+        if cols.to_u64() < MIN_COLS || rows.to_u64() < MIN_ROWS { pause(mut game) }
+        let next_tick: u64 = start_now + gravity_ns(game)
+        let buf: [u8; 4096] = [0; 4096]
+        let rev: u64 = 1
+        let dirty: bool = true
+        let running: bool = true
+        let status: u8 = 0
+
+        while running && host.is_tty() {
+            // 1. Gravity: advance while playing and the next drop is due.
+            if game.phase == Phase.Playing {
+                let now: u64 = host.now()
+                if now >= next_tick {
+                    tick(mut game)
+                    next_tick = now + gravity_ns(game)
+                    if game.score > best { best = game.score }
+                    dirty = true
+                }
+            }
+
+            // 2. Paint only when something changed.
+            if dirty {
+                draw_game(mut screen.grid, game, best)
+                let bytes = screen.present(rev)
+                if !host.show(mut screen, bytes) {
+                    status = 1
+                    break
+                }
+                rev += 1
+                dirty = false
+            }
+
+            // 3. Wait for input, or for the gravity deadline while playing.
+            let wait_for: u64 = if game.phase == Phase.Playing { next_tick } else { 0 }
+            let deadline = screen.wait_deadline(wait_for)
+            let n = host.read(deadline, mut buf)
+            if n < 0 { break }
+            let count: u64 = n.to_u64()
+
+            screen.keys_from_host(host)
+            let ev_now: u64 = host.now()
+            let input = buf[0..count]
+            loop {
+                let ev = screen.read_event_at(input, ev_now)
+                if ev is terminal.Event.None { break }
+                // Every event (resize, focus, capability reply, key) can change
+                // what should be on screen, so repaint once the batch is handled.
+                dirty = true
+                match ev {
+                    terminal.Event.Resize { cols, rows, .. } => {
+                        // Shrinking below the board size pauses for the same reason.
+                        if cols.to_u64() < MIN_COLS || rows.to_u64() < MIN_ROWS { pause(mut game) }
+                    },
+                    terminal.Event.Focus { gained } => {
+                        // Alt-tabbing (or losing focus) pauses instead of dropping pieces unseen.
+                        if !gained && game.phase == Phase.Playing { pause(mut game) }
+                    },
+                    terminal.Event.Key { .. } => {
+                        let cmd = command_for(ev)
+                        match cmd {
+                            Command.Quit => { running = false },
+                            Command.Restart => {
+                                game = new_game(ev_now)
+                                next_tick = ev_now + gravity_ns(game)
+                            },
+                            Command.Pause => {
+                                if game.phase == Phase.Playing {
+                                    pause(mut game)
+                                } else if game.phase == Phase.Paused {
+                                    resume(mut game)
+                                    next_tick = ev_now + gravity_ns(game)
+                                }
+                            },
+                            Command.Confirm => {
+                                if game.phase == Phase.Paused {
+                                    resume(mut game)
+                                    next_tick = ev_now + gravity_ns(game)
+                                } else if game.phase == Phase.Over {
+                                    game = new_game(ev_now)
+                                    next_tick = ev_now + gravity_ns(game)
+                                }
+                            },
+                            _ => {
+                                if apply_play(mut game, cmd) {
+                                    // Drops and hold start a fresh gravity beat for
+                                    // the new (or just moved) piece.
+                                    match cmd {
+                                        Command.SoftDrop | Command.HardDrop | Command.Hold => {
+                                            next_tick = ev_now + gravity_ns(game)
+                                        },
+                                        _ => (),
+                                    }
+                                }
+                            },
+                        }
+                        if game.score > best { best = game.score }
+                    },
+                    _ => (),
+                }
+                if !running { break }
+            }
+            host.sync_input_deadline(screen.wait_deadline(0))
+            if !running { break }
+        }
+
+        if best > initial_best { save_best(best) }
+        let closed = terminal.Host.close(move host)
+        if closed != 0 { 1 } else { status }
+    }
+}

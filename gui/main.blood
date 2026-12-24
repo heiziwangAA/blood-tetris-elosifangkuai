@@ -1,0 +1,755 @@
+// Native graphical front end for BLOOD TETRIS, built on pkg/ui (Win32 +
+// Direct3D 12 + DirectWrite on Windows). The rules in tetris.game are shared
+// unchanged with the terminal edition.
+namespace tetris.gui
+
+pub const TICK_MS: i64 = 16
+pub const FX_POPUP_NS: u64 = 900_000_000
+pub const LEVELUP_NS: u64 = 1_500_000_000
+priv const SAVE_INTERVAL_NS: u64 = 700_000_000
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Tick,
+    Confirm,
+    TogglePause,
+    Restart,
+    Quit,
+    Left,
+    Right,
+    SoftDrop,
+    HardDrop,
+    RotateCw,
+    RotateCcw,
+    Hold,
+}
+
+pub struct State {
+    pub game: tetris.Game,
+    pub best: u64,
+    pub started: bool,
+    pub ticking: bool,
+    pub next_fall_ns: u64,
+    pub fx_at_ns: u64,
+    pub fx_gain: u64,
+    pub levelup_at_ns: u64,
+    pub levelup_level: u64,
+    pub new_record: bool,
+    pub pending_save: bool,
+    saved_best: u64,
+    last_save_ns: u64,
+    record_before: u64,
+}
+
+pub fn new_state(move game: tetris.Game, best: u64) -> State {
+    State {
+        game,
+        best,
+        started: false,
+        ticking: false,
+        next_fall_ns: 0,
+        fx_at_ns: 0,
+        fx_gain: 0,
+        levelup_at_ns: 0,
+        levelup_level: 0,
+        new_record: false,
+        pending_save: false,
+        saved_best: best,
+        last_save_ns: 0,
+        record_before: best,
+    }
+}
+
+priv fn new_game(now: u64) -> tetris.Game {
+    tetris.Game.new(now ^ 0x9E37_79B9_7F4A_7C15)
+}
+
+priv fn gravity_ns(game: tetris.Game) -> u64 {
+    tetris.gravity_ms(game) * 1_000_000
+}
+
+// --- State machine -------------------------------------------------------------
+
+priv fn flush_save(mut s: State, now: u64) {
+    if s.best > s.saved_best {
+        s.pending_save = true
+        s.saved_best = s.best
+        s.last_save_ns = now
+    }
+}
+
+priv fn begin_round(mut s: State, now: u64) {
+    s.started = true
+    s.ticking = true
+    s.record_before = s.best
+    s.new_record = false
+    s.next_fall_ns = now + gravity_ns(s.game)
+    s.fx_at_ns = 0
+    s.fx_gain = 0
+    s.levelup_at_ns = 0
+    s.levelup_level = 0
+}
+
+priv fn restart_round(mut s: State, now: u64) {
+    flush_save(mut s, now)
+    s.game = new_game(now)
+    s.started = true
+    s.ticking = true
+    s.record_before = s.best
+    s.new_record = false
+    s.next_fall_ns = now + gravity_ns(s.game)
+    s.fx_at_ns = 0
+    s.fx_gain = 0
+    s.levelup_at_ns = 0
+    s.levelup_level = 0
+}
+
+priv fn after_play(mut s: State, now: u64, score_before: u64, lines_before: u64, level_before: u64) {
+    if s.game.lines > lines_before {
+        s.fx_at_ns = now
+        s.fx_gain = if s.game.score >= score_before { s.game.score - score_before } else { 0 }
+    }
+    if s.game.level > level_before {
+        s.levelup_at_ns = now
+        s.levelup_level = s.game.level
+    }
+    if s.game.score > s.best {
+        s.best = s.game.score
+        if s.best > s.saved_best && now >= s.last_save_ns + SAVE_INTERVAL_NS {
+            s.pending_save = true
+            s.saved_best = s.best
+            s.last_save_ns = now
+        }
+    }
+    if s.game.phase == tetris.Phase.Over {
+        s.new_record = s.game.score > 0 && s.game.score > s.record_before
+        flush_save(mut s, now)
+    }
+}
+
+/// Pure state transition (no timers, no disk): tests drive this directly.
+pub fn update(mut s: State, msg: Msg, now: u64) {
+    match msg {
+        Msg.Tick => {
+            // Flush a record set during the last 700 ms once the throttle window
+            // passes, so closing the window with the mouse does not lose it.
+            if s.best > s.saved_best && now >= s.last_save_ns + SAVE_INTERVAL_NS {
+                s.pending_save = true
+                s.saved_best = s.best
+                s.last_save_ns = now
+            }
+            if s.started && s.game.phase == tetris.Phase.Playing && now >= s.next_fall_ns {
+                let sb: u64 = s.game.score
+                let lb: u64 = s.game.lines
+                let vb: u64 = s.game.level
+                tetris.tick(mut s.game)
+                s.next_fall_ns = now + gravity_ns(s.game)
+                after_play(mut s, now, sb, lb, vb)
+            }
+        },
+        Msg.Confirm => {
+            if !s.started {
+                begin_round(mut s, now)
+            } else if s.game.phase == tetris.Phase.Paused {
+                tetris.resume(mut s.game)
+                s.next_fall_ns = now + gravity_ns(s.game)
+            } else if s.game.phase == tetris.Phase.Over {
+                restart_round(mut s, now)
+            }
+        },
+        Msg.TogglePause => {
+            if !s.started { return }
+            if s.game.phase == tetris.Phase.Playing {
+                tetris.pause(mut s.game)
+                flush_save(mut s, now)
+            } else if s.game.phase == tetris.Phase.Paused {
+                tetris.resume(mut s.game)
+                s.next_fall_ns = now + gravity_ns(s.game)
+            }
+        },
+        Msg.Restart => {
+            restart_round(mut s, now)
+        },
+        Msg.Quit => {
+            flush_save(mut s, now)
+        },
+        _ => {
+            if !s.started || s.game.phase != tetris.Phase.Playing { return }
+            let sb: u64 = s.game.score
+            let lb: u64 = s.game.lines
+            let vb: u64 = s.game.level
+            let cmd: tetris.Command = match msg {
+                Msg.Left => tetris.Command.Left,
+                Msg.Right => tetris.Command.Right,
+                Msg.SoftDrop => tetris.Command.SoftDrop,
+                Msg.HardDrop => tetris.Command.HardDrop,
+                Msg.RotateCw => tetris.Command.RotateCw,
+                Msg.RotateCcw => tetris.Command.RotateCcw,
+                Msg.Hold => tetris.Command.Hold,
+                _ => tetris.Command.None,
+            }
+            if tetris.apply_play(mut s.game, cmd) {
+                match msg {
+                    Msg.SoftDrop | Msg.HardDrop | Msg.Hold => { s.next_fall_ns = now + gravity_ns(s.game) },
+                    _ => (),
+                }
+                after_play(mut s, now, sb, lb, vb)
+            }
+        },
+    }
+}
+
+/// ui.run callback wrapper: advances time, schedules the 60 Hz Tick chain, and
+/// persists the best score whenever `update` marks it due.
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
+    let now: u64 = std.perf.now_ns()
+    let was_ticking: bool = s.ticking
+    let quitting: bool = msg == Msg.Quit
+    update(mut s, msg, now)
+    if s.pending_save {
+        tetris.save_best(s.best)
+        s.pending_save = false
+    }
+    if s.ticking && msg == Msg.Tick {
+        cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+    } else if !was_ticking && s.ticking {
+        cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+    }
+    if quitting { cmds.quit() }
+    move cmds
+}
+
+// --- Text and style helpers ----------------------------------------------------
+
+priv fn ts(mut v: ui.View<Msg>, hex: u32, a: f32, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgba(hex, a)), font: ui.Font.sized(size, face) })
+}
+
+priv fn tsc(mut v: ui.View<Msg>, hex: u32, a: f32, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgba(hex, a)), font: ui.Font.aligned(size, face, ui.TextAlign.Center), text_align: .Some(ui.TextAlign.Center) })
+}
+
+/// Formats an integer with thousands separators, e.g. 12345 -> "12,345".
+pub fn fmt_num(n: u64) -> str {
+    let digits: str = "${n}"
+    let out: str = ""
+    let len: u64 = digits.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push(",") }
+        out.push(std.text.from_scalar(digits.byte(i).to_u32()))
+    }
+    out
+}
+
+priv fn popup_fade(p: f32) -> f32 {
+    if p <= 0.62 { 1.0 }
+    else {
+        let f: f32 = 1.0 - (p - 0.62) / 0.38
+        if f < 0.0 { 0.0 } else { f }
+    }
+}
+
+priv fn card_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: rgba(0x121b35, 0.97), to: rgba(0x0c1326, 0.97), vertical: true }),
+        radius: 18.0,
+        border_w: 1.0,
+        border: .Some(rgba(0x94a3b8, 0.16)),
+        shadow_blur: 26.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.34,
+        pad: ui.Insets.all(14.0),
+    })
+}
+
+priv fn board_card_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: rgba(0x16213f, 1.0), to: rgba(0x0a1022, 1.0), vertical: true }),
+        radius: 20.0,
+        border_w: 1.0,
+        border: .Some(rgba(0x94a3b8, 0.24)),
+        shadow_blur: 34.0,
+        shadow_dy: 14.0,
+        shadow_alpha: 0.42,
+        pad: ui.Insets.all(CARD_PAD),
+    })
+}
+
+priv fn card_title(mut v: ui.View<Msg>, title: str, hint: str) {
+    let t1 = ts(mut v, 0xcbd5e1, 1.0, 13.5, ui.FACE_SEMIBOLD)
+    let t2 = ts(mut v, 0x7f8ea8, 1.0, 10.5, ui.FACE_MEDIUM)
+    v.row("card_head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("card_title", title, t1)
+        if hint.len() > 0 { v.text("card_hint", hint, t2) }
+    }
+}
+
+/// Rounded on-click button built from a centered container so Chinese labels
+/// stay vertically and horizontally centered. kind: 0 primary, 1 secondary, 2 quiet danger.
+priv fn action_button(mut v: ui.View<Msg>, key: str, label: str, msg: Msg, kind: u8, height: f32) {
+    let st: ui.StyleId = if kind == 0 {
+        v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: rgb(0x22d3ee), to: rgb(0x818cf8), vertical: false }),
+            bg: .Some(rgb(0x38bdf8)),
+            hover_bg: .Some(rgb(0x67e8f9)),
+            pressed_bg: .Some(rgb(0x0ea5e9)),
+            radius: 12.0,
+            shadow_blur: 18.0,
+            shadow_dy: 6.0,
+            shadow_alpha: 0.32,
+            color: .Some(rgb(0x061020)),
+            font: ui.Font.aligned(14.0, ui.FACE_BOLD, ui.TextAlign.Center),
+            text_align: .Some(ui.TextAlign.Center),
+        })
+    } else if kind == 1 {
+        v.style(ui.Style {
+            bg: .Some(rgba(0x94a3b8, 0.10)),
+            hover_bg: .Some(rgba(0x94a3b8, 0.19)),
+            pressed_bg: .Some(rgba(0x94a3b8, 0.27)),
+            border_w: 1.0,
+            border: .Some(rgba(0x94a3b8, 0.20)),
+            hover_border: .Some(rgba(0x22d3ee, 0.55)),
+            radius: 10.0,
+            color: .Some(rgb(0xe2e8f0)),
+            font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+            text_align: .Some(ui.TextAlign.Center),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(rgba(0xf87171, 0.06)),
+            hover_bg: .Some(rgba(0xf87171, 0.16)),
+            pressed_bg: .Some(rgba(0xf87171, 0.24)),
+            border_w: 1.0,
+            border: .Some(rgba(0xf87171, 0.18)),
+            hover_border: .Some(rgba(0xf87171, 0.45)),
+            radius: 10.0,
+            color: .Some(rgb(0xfda4af)),
+            font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+            text_align: .Some(ui.TextAlign.Center),
+        })
+    }
+    let label_style = if kind == 0 {
+        tsc(mut v, 0x061020, 1.0, 14.0, ui.FACE_BOLD)
+    } else if kind == 1 {
+        tsc(mut v, 0xe2e8f0, 1.0, 13.0, ui.FACE_SEMIBOLD)
+    } else {
+        tsc(mut v, 0xfda4af, 1.0, 13.0, ui.FACE_SEMIBOLD)
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: height }, style: st, align: .Center, justify: .Center }) { mut v =>
+        v.text("btn_label", label, label_style)
+    }
+    v.on_click(msg)
+}
+
+// --- Root ----------------------------------------------------------------------
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    bind_keys(s, mut v)
+    let vp = v.vp()
+    let root = v.style(ui.Style { bg: .Some(rgb(0x070b18)) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.canvas("backdrop", ui.Size { w: vp.w, h: vp.h }, { mut c, t => paint_backdrop(mut c, t, vp.w, vp.h) })
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+            draw_header(s, mut v)
+            draw_body(s, mut v)
+        }
+    }
+}
+
+priv fn bind_keys(s: State, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(ui.KeyIn.Enter, none, Msg.Confirm)
+    v.key(ui.KeyIn.Char { ch: 'r' }, none, Msg.Restart)
+    v.key(ui.KeyIn.Char { ch: 'p' }, none, Msg.TogglePause)
+    if !s.started {
+        v.key(ui.KeyIn.Escape, none, Msg.Quit)
+        v.key(ui.KeyIn.Space, none, Msg.Confirm)
+    } else if s.game.phase == tetris.Phase.Playing {
+        v.key(ui.KeyIn.Left, none, Msg.Left)
+        v.key(ui.KeyIn.Char { ch: 'a' }, none, Msg.Left)
+        v.key(ui.KeyIn.Right, none, Msg.Right)
+        v.key(ui.KeyIn.Char { ch: 'd' }, none, Msg.Right)
+        v.key(ui.KeyIn.Down, none, Msg.SoftDrop)
+        v.key(ui.KeyIn.Char { ch: 's' }, none, Msg.SoftDrop)
+        v.key(ui.KeyIn.Up, none, Msg.RotateCw)
+        v.key(ui.KeyIn.Char { ch: 'w' }, none, Msg.RotateCw)
+        v.key(ui.KeyIn.Char { ch: 'x' }, none, Msg.RotateCw)
+        v.key(ui.KeyIn.Char { ch: 'z' }, none, Msg.RotateCcw)
+        v.key(ui.KeyIn.Space, none, Msg.HardDrop)
+        v.key(ui.KeyIn.Escape, none, Msg.TogglePause)
+        v.key(ui.KeyIn.Char { ch: 'c' }, none, Msg.Hold)
+    } else {
+        // Paused / game over: Enter (or a button) confirms. Space is left
+        // unbound so a held hard-drop key cannot skip the game-over screen.
+        v.key(ui.KeyIn.Escape, none, Msg.TogglePause)
+    }
+}
+
+// --- Header --------------------------------------------------------------------
+
+priv fn draw_header(s: State, mut v: ui.View<Msg>) {
+    let _ = s
+    let blood = ts(mut v, 0xfb7185, 1.0, 25.0, ui.FACE_BOLD)
+    let tetris_t = ts(mut v, 0x22d3ee, 1.0, 25.0, ui.FACE_BOLD)
+    let zh = ts(mut v, 0xcbd5e1, 1.0, 15.0, ui.FACE_SEMIBOLD)
+    let tag = ts(mut v, 0x7f8ea8, 1.0, 11.5, ui.FACE_MEDIUM)
+    let sep = v.style(ui.Style { bg: .Some(rgba(0x94a3b8, 0.28)) })
+    let pill_green = v.style(ui.Style { bg: .Some(rgba(0x34d399, 0.10)), border_w: 1.0, border: .Some(rgba(0x34d399, 0.28)), corners: ui.CornerShape.Capsule, radius: 14.0, pad: ui.Insets.xy(11.0, 5.0) })
+    let pill_slate = v.style(ui.Style { bg: .Some(rgba(0x94a3b8, 0.08)), border_w: 1.0, border: .Some(rgba(0x94a3b8, 0.16)), corners: ui.CornerShape.Capsule, radius: 14.0, pad: ui.Insets.xy(11.0, 5.0) })
+    let dot = v.style(ui.Style { bg: .Some(rgb(0x34d399)), corners: ui.CornerShape.Circle, radius: 4.0 })
+    let green_text = ts(mut v, 0xa7f3d0, 1.0, 11.5, ui.FACE_SEMIBOLD)
+    let slate_text = ts(mut v, 0xb6c2d6, 1.0, 11.5, ui.FACE_MEDIUM)
+
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("brand", ui.Box { h: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+            v.canvas("logo", ui.Size { w: 36.0, h: 36.0 }, { mut c, _t => paint_logo(mut c) })
+            v.col("brand_text", ui.Box { h: .Fill, gap: 3.0, justify: .Center }) { mut v =>
+                v.row("title_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("brand_blood", "BLOOD", blood)
+                    v.text("brand_tetris", "TETRIS", tetris_t)
+                    v.rect("title_sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: sep })
+                    v.text("brand_zh", "俄罗斯方块", zh)
+                }
+                v.text("tagline", "经典 7-BAG · SRS 旋转踢墙 · 霓虹街机", tag)
+            }
+        }
+        v.row("header_pills", ui.Box { h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.row("mode_pill", ui.Box { w: .Hug, h: .Hug, style: pill_green, align: .Center, gap: 6.0 }) { mut v =>
+                v.rect("mode_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot })
+                v.text("mode_text", "经典模式", green_text)
+            }
+            v.row("rules_pill", ui.Box { w: .Hug, h: .Hug, style: pill_slate, align: .Center }) { mut v =>
+                v.text("rules_text", "SRS · 7-BAG", slate_text)
+            }
+        }
+    }
+}
+
+// --- Body ----------------------------------------------------------------------
+
+priv fn draw_body(s: State, mut v: ui.View<Msg>) {
+    v.row("body", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 18.0 }) { mut v =>
+        draw_left(s, mut v)
+        draw_board(s, mut v)
+        draw_right(s, mut v)
+    }
+}
+
+priv fn draw_left(s: State, mut v: ui.View<Msg>) {
+    let card = card_style(mut v)
+    v.col("left_col", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 630.0 }, gap: 12.0 }) { mut v =>
+        let well = v.style(ui.Style { bg: .Some(rgba(0x030712, 0.56)), radius: 12.0, border_w: 1.0, border: .Some(rgba(0x94a3b8, 0.10)), pad: ui.Insets.all(6.0) })
+        v.col("hold_card", ui.Box { w: .Fill, h: .Fixed { pt: 132.0 }, style: card, gap: 8.0 }) { mut v =>
+            card_title(mut v, "暂存", "HOLD · C")
+            v.stack("hold_well", ui.Box { w: .Fill, h: .Fixed { pt: 76.0 }, style: well }) { mut v =>
+                v.canvas("hold_cv", ui.Size { w: 180.0, h: 64.0 }, { mut c, _t => paint_preview(mut c, s.game.hold, 180.0, 64.0) })
+                if s.game.hold == 0 {
+                    let hint = ts(mut v, 0x64748b, 1.0, 12.5, ui.FACE_MEDIUM)
+                    v.col("hold_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("hold_empty_text", "按 C 暂存", hint)
+                    }
+                }
+            }
+        }
+        draw_stats(s, mut v, card)
+        draw_help(mut v, card)
+    }
+}
+
+priv fn draw_stats(s: State, mut v: ui.View<Msg>, card: ui.StyleId) {
+    let div = v.style(ui.Style { bg: .Some(rgba(0x94a3b8, 0.12)) })
+    let pill = v.style(ui.Style { bg: .Some(rgba(0x22d3ee, 0.10)), border_w: 1.0, border: .Some(rgba(0x22d3ee, 0.28)), corners: ui.CornerShape.Capsule, radius: 12.0, pad: ui.Insets.xy(8.0, 3.0) })
+    let lvl_text = ts(mut v, 0x67e8f9, 1.0, 11.0, ui.FACE_SEMIBOLD)
+    let title = ts(mut v, 0xcbd5e1, 1.0, 13.5, ui.FACE_SEMIBOLD)
+    let label = ts(mut v, 0x7f8ea8, 1.0, 11.0, ui.FACE_MEDIUM)
+    let score_t = ts(mut v, 0xf8fafc, 1.0, 35.0, ui.FACE_BOLD)
+    let best_t = ts(mut v, 0xfbbf24, 1.0, 17.0, ui.FACE_BOLD)
+    let lines_t = ts(mut v, 0x67e8f9, 1.0, 17.0, ui.FACE_BOLD)
+    let prog_t = ts(mut v, 0x9fb0c8, 1.0, 11.0, ui.FACE_MEDIUM)
+    let track = v.style(ui.Style { bg: .Some(rgba(0x94a3b8, 0.16)), corners: ui.CornerShape.Capsule, radius: 4.0 })
+    let fill_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rgb(0x22d3ee), to: rgb(0x818cf8), vertical: false }), corners: ui.CornerShape.Capsule, radius: 4.0 })
+    let rem: u64 = 10 - (s.game.lines % 10)
+    let prog: f32 = (s.game.lines % 10).to_f32() / 10.0
+
+    v.col("stats_card", ui.Box { w: .Fill, h: .Fixed { pt: 244.0 }, style: card, gap: 6.0 }) { mut v =>
+        v.row("stats_head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("stats_title", "本局数据", title)
+            v.row("lvl_pill", ui.Box { w: .Hug, h: .Hug, style: pill, align: .Center }) { mut v =>
+                v.text("lvl_pill_text", "等级 ${s.game.level}", lvl_text)
+            }
+        }
+        v.text("score_label", "得分", label)
+        v.text("score_value", fmt_num(s.game.score), score_t)
+        v.rect("stats_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div })
+        v.row("mini_stats", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start }) { mut v =>
+            v.col("best_col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("best_label", "最高分", label)
+                v.text("best_value", fmt_num(s.best), best_t)
+            }
+            v.col("lines_col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("lines_label", "消行", label)
+                v.text("lines_value", "${s.game.lines}", lines_t)
+            }
+        }
+        v.row("prog_head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("prog_label", "升级进度", prog_t)
+            v.text("prog_rem", "再消 ${rem} 行升级", prog_t)
+        }
+        v.stack("lvl_bar", ui.Box { w: .Fill, h: .Fixed { pt: 7.0 } }) { mut v =>
+            v.rect("lvl_track", ui.Box { w: .Fill, h: .Fill, style: track })
+            if prog > 0.0 {
+                v.rect("lvl_fill", ui.Box { w: .Fixed { pt: 192.0 * prog }, h: .Fill, style: fill_st })
+            }
+        }
+    }
+}
+
+priv fn help_cell(mut v: ui.View<Msg>, cap: str, action: str) {
+    let cap_st = v.style(ui.Style { bg: .Some(rgba(0x94a3b8, 0.14)), border_w: 1.0, border: .Some(rgba(0x94a3b8, 0.22)), radius: 6.0, pad: ui.Insets.xy(5.0, 2.0) })
+    let cap_t = tsc(mut v, 0xf1f5f9, 1.0, 10.5, ui.FACE_SEMIBOLD)
+    let act_t = ts(mut v, 0x9fb0c8, 1.0, 12.0, ui.FACE_MEDIUM)
+    v.hstack(6.0) { mut v =>
+        v.row("cap", ui.Box { w: .Hug, h: .Hug, style: cap_st, align: .Center }) { mut v =>
+            v.text("cap_text", cap, cap_t)
+        }
+        v.text("act", action, act_t)
+    }
+}
+
+priv fn draw_help(mut v: ui.View<Msg>, card: ui.StyleId) {
+    let tip = ts(mut v, 0x64748b, 1.0, 10.5, ui.FACE_MEDIUM)
+    v.col("help_card", ui.Box { w: .Fill, h: .Fill, style: card, gap: 10.0 }) { mut v =>
+        card_title(mut v, "操作指南", "WASD 同样可用")
+        v.grid("keys", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, [ui.GridTrack.Fixed { pt: 92.0 }, ui.GridTrack.Fixed { pt: 92.0 }]) { mut v =>
+            help_cell(mut v, "← →", "移动")
+            help_cell(mut v, "↑ / X", "顺时针")
+            help_cell(mut v, "Z", "逆时针")
+            help_cell(mut v, "↓", "软降")
+            help_cell(mut v, "空格", "硬降")
+            help_cell(mut v, "C", "暂存")
+            help_cell(mut v, "P", "暂停")
+            help_cell(mut v, "R", "重开")
+        }
+        v.col("help_foot", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+            v.text("help_tip", "四行消除 = 800 × 等级分", tip)
+        }
+    }
+}
+
+// --- Board ---------------------------------------------------------------------
+
+/// Stack children share one origin, so each 150-point band lives in a 300x600
+/// slot column with a top spacer that pushes it to its rows.
+priv fn band_slot(mut v: ui.View<Msg>, game: tetris.Game, band: u64) {
+    v.col("band_slot_${band}", ui.Box { w: .Fixed { pt: BOARD_W }, h: .Fixed { pt: BOARD_H } }) { mut v =>
+        let top: f32 = band.to_f32() * BAND_H
+        if top > 0.0 {
+            v.spacer("band_gap", .Fixed { pt: 1.0 }, .Fixed { pt: top })
+        }
+        v.canvas("band_cv", ui.Size { w: BOARD_W, h: BAND_H }, { mut c, _t => paint_board_band(mut c, game, band) })
+    }
+}
+
+priv fn draw_board(s: State, mut v: ui.View<Msg>) {
+    let card = board_card_style(mut v)
+    v.stack("board_card", ui.Box { w: .Fixed { pt: BOARD_CARD_W }, h: .Fixed { pt: BOARD_CARD_H }, style: card, pad: ui.Insets.all(CARD_PAD) }) { mut v =>
+        band_slot(mut v, s.game, 0)
+        band_slot(mut v, s.game, 1)
+        band_slot(mut v, s.game, 2)
+        band_slot(mut v, s.game, 3)
+        v.canvas("board_fx", ui.Size { w: BOARD_W, h: BOARD_H }, { mut c, t => paint_board_fx(mut c, t.ns, s.game, s.started, s.fx_at_ns) })
+        draw_popups(s, mut v, v.now_ns)
+        if !s.started {
+            draw_dim(mut v)
+            draw_ready(mut v)
+        } else if s.game.phase == tetris.Phase.Paused {
+            draw_dim(mut v)
+            draw_paused(mut v)
+        } else if s.game.phase == tetris.Phase.Over {
+            draw_dim(mut v)
+            draw_over(s, mut v)
+        }
+    }
+}
+
+priv fn draw_dim(mut v: ui.View<Msg>) {
+    let dim = v.style(ui.Style { bg: .Some(rgba(0x030712, 0.74)), radius: 12.0 })
+    v.rect("board_dim", ui.Box { w: .Fixed { pt: BOARD_W }, h: .Fixed { pt: BOARD_H }, style: dim })
+}
+
+priv fn overlay_card_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: rgba(0x1c2749, 0.99), to: rgba(0x111a34, 0.99), vertical: true }),
+        radius: 18.0,
+        border_w: 1.0,
+        border: .Some(rgba(0xcbd5e1, 0.16)),
+        shadow_blur: 30.0,
+        shadow_dy: 12.0,
+        shadow_alpha: 0.48,
+        pad: ui.Insets.all(20.0),
+    })
+}
+
+@inline
+priv fn overlay_center(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let card = overlay_card_style(mut v)
+    v.col("overlay_center", ui.Box { w: .Fixed { pt: BOARD_W }, h: .Fixed { pt: BOARD_H }, align: .Center, justify: .Center }) { mut v =>
+        v.col("overlay_card", ui.Box { w: .Fixed { pt: 224.0 }, h: .Hug, style: card, gap: 10.0, align: .Center }) { mut v =>
+            body(mut v)
+        }
+    }
+}
+
+priv fn draw_ready(mut v: ui.View<Msg>) {
+    let title = tsc(mut v, 0xf8fafc, 1.0, 26.0, ui.FACE_BOLD)
+    let sub = tsc(mut v, 0x9fb0c8, 1.0, 12.5, ui.FACE_MEDIUM)
+    let hint = tsc(mut v, 0x7f8ea8, 1.0, 11.0, ui.FACE_MEDIUM)
+    overlay_center(mut v, { mut v =>
+        v.canvas("ready_logo", ui.Size { w: 36.0, h: 36.0 }, { mut c, _t => paint_logo(mut c) })
+        v.text_box("ready_title", "准备开始", .Fill, .Hug, title)
+        v.text_box("ready_sub", "经典俄罗斯方块 · 霓虹图形版", .Fill, .Hug, sub)
+        v.spacer("ready_gap", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
+        action_button(mut v, "btn_start", "开始游戏  ·  Enter", Msg.Confirm, 0u8, 46.0)
+        v.text_box("ready_hint", "按 Enter 或点击按钮开始", .Fill, .Hug, hint)
+    })
+}
+
+priv fn draw_paused(mut v: ui.View<Msg>) {
+    let title = tsc(mut v, 0xfbbf24, 1.0, 27.0, ui.FACE_BOLD)
+    let sub = tsc(mut v, 0xcbd5e1, 1.0, 12.5, ui.FACE_MEDIUM)
+    overlay_center(mut v, { mut v =>
+        v.text_box("pause_title", "已暂停", .Fill, .Hug, title)
+        v.text_box("pause_sub", "按 P 或 Enter 继续游戏", .Fill, .Hug, sub)
+        v.spacer("pause_gap", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
+        action_button(mut v, "btn_resume", "继续游戏  ·  P", Msg.TogglePause, 0u8, 46.0)
+        action_button(mut v, "btn_restart_p", "重新开始  ·  R", Msg.Restart, 1u8, 38.0)
+    })
+}
+
+priv fn draw_over(s: State, mut v: ui.View<Msg>) {
+    let title = tsc(mut v, 0xfb7185, 1.0, 27.0, ui.FACE_BOLD)
+    let label = tsc(mut v, 0x9fb0c8, 1.0, 12.0, ui.FACE_MEDIUM)
+    let score_t = tsc(mut v, 0xf8fafc, 1.0, 33.0, ui.FACE_BOLD)
+    let stats_t = tsc(mut v, 0xcbd5e1, 1.0, 12.5, ui.FACE_MEDIUM)
+    let record_t = tsc(mut v, 0xfde68a, 1.0, 12.0, ui.FACE_BOLD)
+    let record_pill = v.style(ui.Style { bg: .Some(rgba(0xfbbf24, 0.14)), border_w: 1.0, border: .Some(rgba(0xfbbf24, 0.45)), corners: ui.CornerShape.Capsule, radius: 12.0, pad: ui.Insets.xy(10.0, 4.0) })
+
+    overlay_center(mut v, { mut v =>
+        v.text_box("over_title", "游戏结束", .Fill, .Hug, title)
+        if s.new_record {
+            v.row("record_pill", ui.Box { w: .Hug, h: .Hug, style: record_pill, align: .Center }) { mut v =>
+                v.text("record_text", "新纪录！", record_t)
+            }
+        }
+        v.text_box("over_score_label", "本局得分", .Fill, .Hug, label)
+        v.text_box("over_score", fmt_num(s.game.score), .Fill, .Hug, score_t)
+        v.text_box("over_stats", "消行 ${s.game.lines}  ·  等级 ${s.game.level}", .Fill, .Hug, stats_t)
+        v.spacer("over_gap", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
+        action_button(mut v, "btn_again", "再来一局  ·  Enter", Msg.Confirm, 0u8, 46.0)
+        action_button(mut v, "btn_quit_over", "退出游戏", Msg.Quit, 2u8, 34.0)
+    })
+}
+
+// Floating "+score" and "level up" pills inside the board, above the well and
+// below any modal dim layer.
+priv fn draw_popups(s: State, mut v: ui.View<Msg>, now: u64) {
+    if !s.started || s.game.phase != tetris.Phase.Playing { return }
+    let clear_on: bool = s.fx_at_ns > 0 && now >= s.fx_at_ns && now < s.fx_at_ns + FX_POPUP_NS && s.fx_gain > 0
+    let up_on: bool = s.levelup_at_ns > 0 && now >= s.levelup_at_ns && now < s.levelup_at_ns + LEVELUP_NS
+    if clear_on {
+        let p: f32 = (now - s.fx_at_ns).to_f32() / FX_POPUP_NS.to_f32()
+        let fade: f32 = popup_fade(p)
+        let pill = v.style(ui.Style { bg: .Some(rgba(0x1c1607, 0.88)), border_w: 1.0, border: .Some(rgba(0xfbbf24, 0.55)), corners: ui.CornerShape.Capsule, radius: 14.0, pad: ui.Insets.xy(13.0, 5.0), opacity: fade })
+        let txt = ts(mut v, 0xfde68a, 1.0, 14.0, ui.FACE_BOLD)
+        v.col("clear_layer", ui.Box { w: .Fixed { pt: BOARD_W }, h: .Fixed { pt: BOARD_H }, align: .Center, justify: .Start }) { mut v =>
+            v.spacer("clear_top", .Fixed { pt: 1.0 }, .Fixed { pt: 14.0 })
+            v.row("clear_pill", ui.Box { w: .Hug, h: .Hug, style: pill, align: .Center }) { mut v =>
+                v.text("clear_text", "本次 +${s.fx_gain}", txt)
+            }
+        }
+    }
+    if up_on {
+        let p: f32 = (now - s.levelup_at_ns).to_f32() / LEVELUP_NS.to_f32()
+        let fade: f32 = popup_fade(p)
+        let top: f32 = if clear_on { 52.0 } else { 14.0 }
+        let pill = v.style(ui.Style { bg: .Some(rgba(0x061c26, 0.90)), border_w: 1.0, border: .Some(rgba(0x22d3ee, 0.55)), corners: ui.CornerShape.Capsule, radius: 14.0, pad: ui.Insets.xy(13.0, 5.0), opacity: fade })
+        let txt = ts(mut v, 0x67e8f9, 1.0, 14.0, ui.FACE_BOLD)
+        v.col("levelup_layer", ui.Box { w: .Fixed { pt: BOARD_W }, h: .Fixed { pt: BOARD_H }, align: .Center, justify: .Start }) { mut v =>
+            v.spacer("up_top", .Fixed { pt: 1.0 }, .Fixed { pt: top })
+            v.row("up_pill", ui.Box { w: .Hug, h: .Hug, style: pill, align: .Center }) { mut v =>
+                v.text("up_text", "升级！等级 ${s.levelup_level}", txt)
+            }
+        }
+    }
+}
+
+// --- Right column ----------------------------------------------------------------
+
+priv fn draw_right(s: State, mut v: ui.View<Msg>) {
+    let card = card_style(mut v)
+    v.col("right_col", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 630.0 }, gap: 12.0 }) { mut v =>
+        v.col("next_card", ui.Box { w: .Fill, h: .Fixed { pt: 300.0 }, style: card, gap: 8.0 }) { mut v =>
+            card_title(mut v, "接下来", "3 个预览")
+            for slot in 0..3u64 {
+                let kind: u8 = tetris.preview_kind(s.game, slot)
+                let accent: bool = slot == 0
+                let well = v.style(ui.Style {
+                    bg: .Some(if accent { rgba(0x0a192d, 0.74) } else { rgba(0x030712, 0.50) }),
+                    radius: 12.0,
+                    border_w: 1.0,
+                    border: .Some(if accent { rgba(0x22d3ee, 0.42) } else { rgba(0x94a3b8, 0.10) }),
+                    pad: ui.Insets.all(6.0),
+                })
+                v.stack_ix(slot, ui.Box { w: .Fill, h: .Fixed { pt: 76.0 }, style: well }) { mut v =>
+                    v.canvas("next_cv", ui.Size { w: 200.0, h: 64.0 }, { mut c, _t => paint_preview(mut c, kind, 200.0, 64.0) })
+                }
+            }
+        }
+        draw_actions(s, mut v, card)
+    }
+}
+
+priv fn draw_actions(s: State, mut v: ui.View<Msg>, card: ui.StyleId) {
+    let tip_box = v.style(ui.Style { bg: .Some(rgba(0x030712, 0.42)), radius: 12.0, border_w: 1.0, border: .Some(rgba(0x94a3b8, 0.08)), pad: ui.Insets.xy(10.0, 8.0) })
+    let tip_gold = ts(mut v, 0xfcd34d, 1.0, 11.5, ui.FACE_SEMIBOLD)
+    let tip_a = ts(mut v, 0x9fb0c8, 1.0, 11.5, ui.FACE_MEDIUM)
+    let tip_b = ts(mut v, 0x7f8ea8, 1.0, 11.0, ui.FACE_MEDIUM)
+    let div = v.style(ui.Style { bg: .Some(rgba(0x94a3b8, 0.12)) })
+
+    let primary_label: str = if !s.started { "开始游戏  ·  Enter" }
+        else if s.game.phase == tetris.Phase.Playing { "暂停  ·  P" }
+        else if s.game.phase == tetris.Phase.Paused { "继续游戏  ·  P" }
+        else { "再来一局  ·  Enter" }
+    let primary_msg: Msg = if s.started && s.game.phase != tetris.Phase.Over { Msg.TogglePause } else { Msg.Confirm }
+
+    v.col("actions_card", ui.Box { w: .Fill, h: .Fill, style: card, gap: 9.0 }) { mut v =>
+        card_title(mut v, "游戏", "")
+        action_button(mut v, "btn_primary", primary_label, primary_msg, 0u8, 46.0)
+        action_button(mut v, "btn_restart", "重新开始  ·  R", Msg.Restart, 1u8, 38.0)
+        action_button(mut v, "btn_quit", "退出游戏", Msg.Quit, 2u8, 34.0)
+        v.rect("act_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div })
+        v.col("tip_box", ui.Box { w: .Fill, h: .Fill, style: tip_box, gap: 4.0, justify: .Center }) { mut v =>
+            v.text("tip_1", "四行消除 = 800 × 等级", tip_gold)
+            v.text("tip_2", "每消 10 行升级并加速", tip_a)
+            v.text("tip_3", "软降每格 +1 · 硬降每格 +2", tip_b)
+        }
+    }
+}
+
+// --- Entry point -----------------------------------------------------------------
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let now: u64 = std.perf.now_ns()
+        let best: u64 = tetris.load_best()
+        let state: State = new_state(new_game(now), best)
+        ui.run(
+            "BLOOD TETRIS · 俄罗斯方块",
+            WIN_W,
+            WIN_H,
+            state,
+            draw,
+            { mut st, move msg, move cmds => on(mut st, move msg, move cmds) },
+        )
+    }
+}

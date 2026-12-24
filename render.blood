@@ -1,0 +1,227 @@
+// Terminal renderer: paints a Game into a terminal.Grid with truecolor cells.
+// The layout is fixed at 64x24 cells so it fits an 80x24 window with margin.
+namespace tetris
+
+pub const MIN_COLS: u64 = 64
+pub const MIN_ROWS: u64 = 24
+
+// Board geometry: a 30-column (3 per cell) by 20-row well inside a frame at
+// columns 1..32, a vertical divider at column 33, and a 28-column side panel
+// at columns 35..62.
+priv const CELL_COLS: u64 = 3
+priv const BOARD_X: u64 = 2
+priv const BOARD_Y: u64 = 1
+priv const FRAME_RIGHT: u64 = 32
+priv const DIVIDER_X: u64 = 33
+priv const PANEL_X: u64 = 35
+priv const PANEL_W: u64 = 28
+
+// 63 cells wide, so it fits the left 63 columns of a 64x24 terminal exactly.
+priv const HELP_MOVE: str = "←→/AD 移动  ↑/X/W 顺时针  Z 逆时针  ↓/S 软降  空格 硬降  C 暂存"
+priv const HELP_KEYS: str = "P 暂停  R 重开  Q 退出"
+
+// --- Palette -----------------------------------------------------------------
+
+priv fn page_bg() -> terminal.Color { terminal.rgb(7, 10, 20) }
+priv fn board_bg() -> terminal.Color { terminal.rgb(12, 17, 30) }
+priv fn frame_ink() -> terminal.Color { terminal.rgb(100, 116, 145) }
+priv fn divider_ink() -> terminal.Color { terminal.rgb(45, 58, 84) }
+priv fn label_ink() -> terminal.Color { terminal.rgb(122, 139, 165) }
+priv fn help_ink() -> terminal.Color { terminal.rgb(100, 116, 145) }
+priv fn value_ink() -> terminal.Color { terminal.rgb(229, 236, 246) }
+priv fn accent_ink() -> terminal.Color { terminal.rgb(34, 211, 238) }
+priv fn gold_ink() -> terminal.Color { terminal.rgb(250, 204, 21) }
+priv fn good_ink() -> terminal.Color { terminal.rgb(74, 222, 128) }
+priv fn danger_ink() -> terminal.Color { terminal.rgb(248, 113, 113) }
+priv fn empty_dot_ink() -> terminal.Color { terminal.rgb(38, 50, 76) }
+
+/// Fill colour of a settled or active tetromino.
+pub fn piece_color(kind: u8) -> terminal.Color {
+    match kind {
+        KIND_I => terminal.rgb(34, 211, 238),   // cyan
+        KIND_O => terminal.rgb(250, 204, 21),   // yellow
+        KIND_T => terminal.rgb(192, 132, 252),  // purple
+        KIND_S => terminal.rgb(74, 222, 128),   // green
+        KIND_Z => terminal.rgb(248, 113, 113),  // red
+        KIND_J => terminal.rgb(96, 165, 250),   // blue
+        KIND_L => terminal.rgb(251, 146, 60),   // orange
+        _ => terminal.Color.Default,
+    }
+}
+
+/// Muted shade used for the landing ghost.
+pub fn ghost_color(kind: u8) -> terminal.Color {
+    match kind {
+        KIND_I => terminal.rgb(21, 94, 117),
+        KIND_O => terminal.rgb(120, 98, 24),
+        KIND_T => terminal.rgb(88, 60, 122),
+        KIND_S => terminal.rgb(35, 104, 62),
+        KIND_Z => terminal.rgb(122, 52, 56),
+        KIND_J => terminal.rgb(40, 76, 126),
+        KIND_L => terminal.rgb(126, 72, 34),
+        _ => terminal.Color.Default,
+    }
+}
+
+priv fn ink(fg: terminal.Color) -> terminal.Style {
+    terminal.style_fg_bg(fg, page_bg())
+}
+
+priv fn bold(fg: terminal.Color) -> terminal.Style {
+    terminal.Style { fg, bg: page_bg(), attr: terminal.ATTR_BOLD }
+}
+
+// --- Entry point ---------------------------------------------------------------
+
+/// Draws the whole screen for `game`. `high` is the best score to show in the
+/// panel (the game itself does not own persistence).
+pub fn draw_game(mut grid: terminal.Grid, game: Game, high: u64) {
+    let cols: u64 = grid.cols
+    let rows: u64 = grid.rows
+    terminal.clear_rect(mut grid, terminal.rect(0, 0, cols, rows), ink(page_bg()))
+    if cols < MIN_COLS || rows < MIN_ROWS {
+        draw_too_small(mut grid)
+        return
+    }
+    draw_frame(mut grid)
+    draw_board(mut grid, game)
+    draw_panel(mut grid, game, high)
+    draw_footer(mut grid)
+}
+
+priv fn draw_too_small(mut grid: terminal.Grid) {
+    let _ = terminal.put_str(mut grid, 2, 1, "终端窗口太小", bold(danger_ink()))
+    let _ = terminal.put_str(mut grid, 2, 3, "BLOOD 俄罗斯方块需要至少 64 x 24 的窗口。", ink(label_ink()))
+    let _ = terminal.put_str(mut grid, 2, 4, "放大窗口后按 P 继续，按 Q 退出。", ink(label_ink()))
+}
+
+// --- Board ---------------------------------------------------------------------
+
+priv fn draw_frame(mut grid: terminal.Grid) {
+    let st = ink(frame_ink())
+    terminal.put_str(mut grid, 1, 0, "╔", st)
+    terminal.hline(mut grid, 2, 0, 30, terminal.Border.Double, st)
+    terminal.put_str(mut grid, FRAME_RIGHT, 0, "╗", st)
+    for y in 1..=20u64 {
+        terminal.put_str(mut grid, 1, y, "║", st)
+        terminal.put_str(mut grid, FRAME_RIGHT, y, "║", st)
+    }
+    terminal.put_str(mut grid, 1, 21, "╚", st)
+    terminal.hline(mut grid, 2, 21, 30, terminal.Border.Double, st)
+    terminal.put_str(mut grid, FRAME_RIGHT, 21, "╝", st)
+    // Panel divider.
+    let div = ink(divider_ink())
+    for y in 0..=22u64 {
+        terminal.put_str(mut grid, DIVIDER_X, y, "│", div)
+    }
+}
+
+priv fn cell_is(cells: [(i64, i64); 4], x: i64, y: i64) -> bool {
+    for i in 0..4u64 {
+        if cells[i].0 == x && cells[i].1 == y { return true }
+    }
+    false
+}
+
+priv fn draw_board(mut grid: terminal.Grid, game: Game) {
+    let active_cells = piece_cells(game.active)
+    let shadow_cells = piece_cells(ghost(game))
+    let show_active: bool = game.phase != Phase.Over
+    for y in 0..20u64 {
+        let row_y: u64 = BOARD_Y + y
+        let yi: i64 = y.to_i64()
+        for x in 0..10u64 {
+            let xi: i64 = x.to_i64()
+            let kind: u8 = game.board[y * BOARD_W + x]
+            let ghost_here: bool = false
+            if show_active {
+                if cell_is(active_cells, xi, yi) {
+                    kind = game.active.kind
+                } else if kind == 0 && cell_is(shadow_cells, xi, yi) {
+                    ghost_here = true
+                }
+            }
+            let col: u64 = BOARD_X + x * CELL_COLS
+            if kind != 0 {
+                terminal.put_str(mut grid, col, row_y, "██ ", terminal.style_fg_bg(piece_color(kind), board_bg()))
+            } else if ghost_here {
+                terminal.put_str(mut grid, col, row_y, "░░ ", terminal.style_fg_bg(ghost_color(game.active.kind), board_bg()))
+            } else {
+                terminal.put_str(mut grid, col, row_y, "·  ", terminal.style_fg_bg(empty_dot_ink(), board_bg()))
+            }
+        }
+    }
+}
+
+// --- Side panel ----------------------------------------------------------------
+
+priv fn draw_preview(mut grid: terminal.Grid, x: u64, y: u64, kind: u8) {
+    if kind == 0 { return }
+    let cells = cell_offsets(kind, 0u8)
+    for i in 0..4u64 {
+        let c = cells[i]
+        terminal.put_str(
+            mut grid,
+            x + c.0.to_u64() * CELL_COLS,
+            y + c.1.to_u64(),
+            "██ ",
+            terminal.style_fg_bg(piece_color(kind), page_bg()),
+        )
+    }
+}
+
+priv fn label(mut grid: terminal.Grid, y: u64, text: str) {
+    let _ = terminal.put_str(mut grid, PANEL_X, y, text, bold(label_ink()))
+}
+
+priv fn draw_panel(mut grid: terminal.Grid, game: Game, high: u64) {
+    // Title: "BLOOD" is 5 cells, then a space, then the 10-cell Chinese name.
+    terminal.put_str(mut grid, PANEL_X, 0, "BLOOD", bold(danger_ink()))
+    terminal.put_str(mut grid, PANEL_X + 6, 0, "俄罗斯方块", bold(accent_ink()))
+    let line = ink(divider_ink())
+    terminal.hline(mut grid, PANEL_X, 1, PANEL_W, terminal.Border.Single, line)
+
+    // Hold.
+    label(mut grid, 2, "暂存")
+    if game.hold == 0 {
+        terminal.put_str(mut grid, PANEL_X, 3, "（暂无）", ink(label_ink()))
+    } else {
+        draw_preview(mut grid, PANEL_X, 3, game.hold)
+    }
+
+    // Next three pieces.
+    label(mut grid, 6, "接下来")
+    for slot in 0..PREVIEW_COUNT {
+        let kind: u8 = preview_kind(game, slot)
+        draw_preview(mut grid, PANEL_X, 7 + slot * 3, kind)
+    }
+
+    terminal.hline(mut grid, PANEL_X, 16, PANEL_W, terminal.Border.Single, line)
+
+    // Stats.
+    label(mut grid, 17, "得分")
+    terminal.put_str(mut grid, PANEL_X, 18, "${game.score}", bold(value_ink()))
+    terminal.put_str(mut grid, PANEL_X, 19, "消行 ${game.lines}   等级 ${game.level}", ink(accent_ink()))
+    label(mut grid, 20, "最高分")
+    terminal.put_str(mut grid, PANEL_X, 21, "${high}", bold(gold_ink()))
+
+    // Status on the last panel row.
+    if game.phase == Phase.Paused {
+        let _ = terminal.put_str(mut grid, PANEL_X, 22, "已暂停  P 或 回车 继续", bold(gold_ink()))
+    } else if game.phase == Phase.Over {
+        let _ = terminal.put_str(mut grid, PANEL_X, 22, "游戏结束  回车/R 重开", bold(danger_ink()))
+    } else {
+        match game.last_clear {
+            1 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "消 1 行", bold(value_ink())) },
+            2 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "消 2 行", bold(accent_ink())) },
+            3 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "消 3 行", bold(good_ink())) },
+            4 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "四行消除！", bold(gold_ink())) },
+            _ => (),
+        }
+    }
+}
+
+priv fn draw_footer(mut grid: terminal.Grid) {
+    let _ = terminal.put_str(mut grid, 1, 22, HELP_KEYS, ink(help_ink()))
+    let _ = terminal.put_str(mut grid, 1, 23, HELP_MOVE, ink(help_ink()))
+}

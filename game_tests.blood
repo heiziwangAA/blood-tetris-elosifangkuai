@@ -1,0 +1,430 @@
+namespace tetris
+
+priv fn fill_row(mut g: Game, y: u64, from: u64, to: u64, kind: u8) {
+    for x in from..to {
+        g.board[y * BOARD_W + x] = kind
+    }
+}
+
+priv fn board_at(g: Game, x: u64, y: u64) -> u8 {
+    g.board[y * BOARD_W + x]
+}
+
+priv fn board_sum(g: Game) -> u64 {
+    let total: u64 = 0
+    for i in 0..g.board.len() {
+        if g.board[i] != 0 { total += 1 }
+    }
+    total
+}
+
+test "a new game is ready to play" {
+    let g = Game.new(7)
+    assert g.phase == Phase.Playing
+    assert g.board.len() == 200
+    assert board_sum(g) == 0
+    assert g.active.kind >= 1 && g.active.kind <= 7
+    assert g.active.rot == 0 && g.active.x == 3 && g.active.y == 0
+    assert g.next.len() == 4
+    assert preview_kind(g, 0) >= 1 && preview_kind(g, 0) <= 7
+    assert preview_kind(g, 2) >= 1 && preview_kind(g, 2) <= 7
+    assert preview_kind(g, 99) == 0
+    assert g.hold == 0 && g.can_hold
+    assert g.score == 0 && g.lines == 0 && g.level == 1 && g.last_clear == 0 && g.last_clear_rows == 0
+}
+
+test "the same seed deals the same opening" {
+    let a = Game.new(2026)
+    let b = Game.new(2026)
+    let c = Game.new(2027)
+    let same = a.active.kind == b.active.kind && preview_kind(a, 0) == preview_kind(b, 0) && preview_kind(a, 1) == preview_kind(b, 1) && preview_kind(a, 2) == preview_kind(b, 2)
+    assert same
+    // Different seeds should not all collide over the opening; at least one of
+    // the six visible pieces differs for these two fixed seeds.
+    let differ = a.active.kind != c.active.kind || preview_kind(a, 0) != preview_kind(c, 0) || preview_kind(a, 1) != preview_kind(c, 1) || preview_kind(a, 2) != preview_kind(c, 2)
+    assert differ
+}
+
+test "each seven-bag contains every tetromino once" {
+    let seeds: [u64; 5] = [1, 2, 3, 42, 999]
+    for seed in seeds {
+        let g = Game.new(seed)
+        let seen: Vec<u8> = []
+        for i in 0..7u64 {
+            seen.push(g.active.kind)
+            // Alternate walls so seven pieces never stack out of the 20 rows.
+            if i % 2 == 0 {
+                for _ in 0..8u64 { let _ = move_left(mut g) }
+            } else {
+                for _ in 0..8u64 { let _ = move_right(mut g) }
+            }
+            hard_drop(mut g)
+            assert g.phase == Phase.Playing
+        }
+        for i in 0..7u64 {
+            assert seen[i] >= 1 && seen[i] <= 7
+            for j in (i + 1)..7u64 {
+                assert seen[i] != seen[j]
+            }
+        }
+    }
+}
+
+test "left and right movement stops at walls and at the stack" {
+    let g = Game.new(5)
+    g.active = Piece { kind: KIND_T, rot: 0, x: 3, y: 0 }
+    for _ in 0..20u64 {
+        if !move_left(mut g) { break }
+    }
+    assert g.active.x == 0
+    assert !move_left(mut g)
+    assert g.active.x == 0
+    for _ in 0..20u64 {
+        if !move_right(mut g) { break }
+    }
+    assert g.active.x == 7
+    assert !move_right(mut g)
+    assert g.active.x == 7
+
+    // A block at (0, 6) stops the left arm of a T at x=1, y=5 from moving left.
+    g.board[6 * BOARD_W] = KIND_Z
+    g.active = Piece { kind: KIND_T, rot: 0, x: 1, y: 5 }
+    assert !move_left(mut g)
+    assert g.active.x == 1 && g.active.y == 5
+    // The same T can still move right.
+    assert move_right(mut g)
+    assert g.active.x == 2
+}
+
+test "soft drop adds one point per row and locks at the floor" {
+    let g = Game.new(9)
+    let queued: u8 = preview_kind(g, 0)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
+    assert soft_drop(mut g)
+    assert g.active.y == 1 && g.score == 1
+    assert g.phase == Phase.Playing
+
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 18 }
+    g.score = 0
+    assert !soft_drop(mut g)
+    assert g.score == 0
+    assert board_at(g, 4, 18) == KIND_O && board_at(g, 5, 18) == KIND_O
+    assert board_at(g, 4, 19) == KIND_O && board_at(g, 5, 19) == KIND_O
+    assert board_sum(g) == 4
+    assert g.active.kind == queued && g.active.y == 0 && g.phase == Phase.Playing
+}
+
+test "hard drop scores two per cell, locks, and leaves the ghost alone" {
+    let g = Game.new(13)
+    let queued: u8 = preview_kind(g, 0)
+    g.active = Piece { kind: KIND_I, rot: 0, x: 3, y: 0 }
+    let drop = ghost(g)
+    assert drop.kind == KIND_I && drop.x == 3 && drop.y == 18
+    assert g.active.y == 0
+    hard_drop(mut g)
+    assert g.score == 36
+    for x in 3..7u64 { assert board_at(g, x, 19) == KIND_I }
+    assert board_sum(g) == 4
+    assert g.active.kind == queued && g.active.x == 3 && g.active.y == 0 && g.active.rot == 0
+    assert g.can_hold && g.phase == Phase.Playing && g.last_clear == 0
+}
+
+test "clearing one line compacts the stack and scores at the current level" {
+    let g = Game.new(21)
+    fill_row(mut g, 19, 0, 9, KIND_Z)
+    g.active = Piece { kind: KIND_I, rot: 1, x: 7, y: 0 }
+    assert ghost(g).y == 16
+    hard_drop(mut g)
+    assert g.score == 16 * 2 + 100
+    assert g.lines == 1 && g.level == 1 && g.last_clear == 1
+    assert g.last_clear_rows == (1u32 << 19u32)
+    // The three surviving cells of the vertical I fell one row and fill col 9.
+    assert board_sum(g) == 3
+    assert board_at(g, 9, 17) == KIND_I && board_at(g, 9, 18) == KIND_I && board_at(g, 9, 19) == KIND_I
+    assert board_at(g, 9, 16) == 0 && board_at(g, 0, 19) == 0
+}
+
+test "a four-line Tetris scores 800 times level and levels up every ten lines" {
+    let g = Game.new(22)
+    fill_row(mut g, 16, 1, 10, KIND_J)
+    fill_row(mut g, 17, 1, 10, KIND_J)
+    fill_row(mut g, 18, 1, 10, KIND_J)
+    fill_row(mut g, 19, 1, 10, KIND_J)
+    g.lines = 6
+    g.active = Piece { kind: KIND_I, rot: 1, x: -2, y: 0 }
+    assert ghost(g).y == 16
+    hard_drop(mut g)
+    assert g.last_clear == 4
+    assert g.last_clear_rows == (0xFu32 << 16u32)
+    assert g.score == 16 * 2 + 800
+    assert g.lines == 10 && g.level == 2
+    assert board_sum(g) == 0
+    assert gravity_ms(g) == 730
+}
+
+test "line clear score uses the level before the clear" {
+    let g = Game.new(23)
+    g.lines = 10
+    g.level = 2
+    fill_row(mut g, 19, 0, 9, KIND_L)
+    g.active = Piece { kind: KIND_I, rot: 1, x: 7, y: 0 }
+    hard_drop(mut g)
+    assert g.last_clear == 1
+    assert g.score == 16 * 2 + 100 * 2
+    assert g.lines == 11 && g.level == 2
+}
+
+test "two and three line clears use the 300 and 500 table entries" {
+    let a = Game.new(24)
+    fill_row(mut a, 18, 1, 10, KIND_S)
+    fill_row(mut a, 19, 1, 10, KIND_S)
+    a.active = Piece { kind: KIND_I, rot: 1, x: -2, y: 0 }
+    hard_drop(mut a)
+    assert a.last_clear == 2 && a.score == 16 * 2 + 300 && a.lines == 2
+    assert a.last_clear_rows == (3u32 << 18u32)
+    // The top two cells of the I (rows 16, 17) fall to rows 18 and 19.
+    assert board_sum(a) == 2 && board_at(a, 0, 18) == KIND_I && board_at(a, 0, 19) == KIND_I
+
+    let b = Game.new(25)
+    fill_row(mut b, 17, 1, 10, KIND_T)
+    fill_row(mut b, 18, 1, 10, KIND_T)
+    fill_row(mut b, 19, 1, 10, KIND_T)
+    b.active = Piece { kind: KIND_I, rot: 1, x: -2, y: 0 }
+    hard_drop(mut b)
+    assert b.last_clear == 3 && b.score == 16 * 2 + 500 && b.lines == 3
+    assert b.last_clear_rows == (7u32 << 17u32)
+    // Only the top cell of the I (row 16) survives, landing on the floor.
+    assert board_sum(b) == 1 && board_at(b, 0, 19) == KIND_I
+}
+
+test "clearing a top and bottom row compacts the rows between correctly" {
+    let g = Game.new(26)
+    // Row 1 is full, row 0 has one block at col 0, and row 19 is filled except
+    // for col 9, where a vertical I lands and completes the row.
+    fill_row(mut g, 1, 0, 10, KIND_L)
+    g.board[0] = KIND_Z
+    fill_row(mut g, 19, 0, 9, KIND_J)
+    g.active = Piece { kind: KIND_I, rot: 1, x: 7, y: 16 }
+    hard_drop(mut g)
+    // Rows 1 and 19 clear. Row 0 drops past both to row 2; the I's surviving
+    // cells at old rows 16..18 drop one row past the cleared bottom row.
+    assert g.last_clear == 2
+    assert board_at(g, 0, 2) == KIND_Z
+    assert board_at(g, 9, 17) == KIND_I && board_at(g, 9, 18) == KIND_I && board_at(g, 9, 19) == KIND_I
+    assert board_at(g, 0, 0) == 0 && board_at(g, 0, 1) == 0
+    assert board_sum(g) == 4
+}
+
+test "rotation cycles through four states and O stays put" {
+    let g = Game.new(31)
+    for kind in 1..=7u64 {
+        g.active = Piece { kind: kind.to_u8(), rot: 0, x: 3, y: 0 }
+        let start = piece_cells(g.active)
+        assert rotate_cw(mut g)
+        assert rotate_cw(mut g)
+        assert rotate_cw(mut g)
+        assert rotate_cw(mut g)
+        assert g.active.rot == 0
+        let back = piece_cells(g.active)
+        for i in 0..4u64 { assert start[i] == back[i] }
+        assert g.phase == Phase.Playing
+    }
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
+    let before = piece_cells(g.active)
+    assert rotate_cw(mut g)
+    assert g.active.rot == 1
+    let after = piece_cells(g.active)
+    for i in 0..4u64 { assert before[i] == after[i] }
+}
+
+test "clockwise and counter-clockwise inverses agree" {
+    let g = Game.new(32)
+    for kind in 1..=7u64 {
+        g.active = Piece { kind: kind.to_u8(), rot: 0, x: 3, y: 0 }
+        let start = piece_cells(g.active)
+        assert rotate_cw(mut g)
+        assert rotate_ccw(mut g)
+        assert g.active.rot == 0
+        let back = piece_cells(g.active)
+        for i in 0..4u64 { assert start[i] == back[i] }
+        assert rotate_ccw(mut g)
+        assert g.active.rot == 3
+        assert rotate_cw(mut g)
+        assert g.active.rot == 0
+    }
+}
+
+test "a blocked rotation kicks left when the SRS table offers it" {
+    let g = Game.new(33)
+    g.active = Piece { kind: KIND_T, rot: 0, x: 3, y: 0 }
+    // Rotating T clockwise in place would put its stem at (4, 2). Block it;
+    // SRS's second test shifts the piece one cell left instead.
+    g.board[2 * BOARD_W + 4] = KIND_Z
+    assert rotate_cw(mut g)
+    assert g.active.rot == 1 && g.active.x == 2 && g.active.y == 0
+    let cells = piece_cells(g.active)
+    let ok = cells[0] == (3, 0) && cells[1] == (3, 1) && cells[2] == (4, 1) && cells[3] == (3, 2)
+    assert ok
+}
+
+test "an I piece uses later SRS kicks when earlier ones are blocked" {
+    let g = Game.new(34)
+    g.active = Piece { kind: KIND_I, rot: 0, x: 6, y: 5 }
+    // I at x=6 occupies (6..9, 6). Rotating clockwise targets column 8, rows
+    // 5..8. Blocking two target cells kills the (0,0) test; blocking (6,6)
+    // kills the (-2,0) test; the (+1,0) test lands column 9 cleanly.
+    g.board[6 * BOARD_W + 8] = KIND_Z
+    g.board[7 * BOARD_W + 8] = KIND_Z
+    g.board[6 * BOARD_W + 6] = KIND_Z
+    assert rotate_cw(mut g)
+    assert g.active.rot == 1 && g.active.x == 7 && g.active.y == 5
+    let cells = piece_cells(g.active)
+    let ok = cells[0] == (9, 5) && cells[1] == (9, 6) && cells[2] == (9, 7) && cells[3] == (9, 8)
+    assert ok
+    assert fits(g, g.active)
+}
+
+test "hold stores the first piece, spawns the queue, and swaps once per lock" {
+    let g = Game.new(41)
+    let first: u8 = g.active.kind
+    let second: u8 = preview_kind(g, 0)
+    hold_piece(mut g)
+    assert g.hold == first && g.active.kind == second && !g.can_hold
+    assert g.active.x == 3 && g.active.y == 0 && g.active.rot == 0
+    hold_piece(mut g)
+    assert g.hold == first && g.active.kind == second
+
+    let third: u8 = preview_kind(g, 0)
+    hard_drop(mut g)
+    assert g.can_hold && g.active.kind == third
+    hold_piece(mut g)
+    assert g.hold == third && g.active.kind == first && !g.can_hold
+    assert g.active.x == 3 && g.active.y == 0 && g.active.rot == 0
+}
+
+test "holding a piece that cannot spawn ends the game" {
+    let g = Game.new(42)
+    let first: u8 = g.active.kind
+    // Block every spawn cell without completing a row.
+    fill_row(mut g, 0, 0, 9, KIND_Z)
+    fill_row(mut g, 1, 0, 9, KIND_Z)
+    // The first hold moves `first` into hold and tries to spawn the next piece.
+    hold_piece(mut g)
+    assert g.phase == Phase.Over && g.hold == first && !g.can_hold
+}
+
+test "pause freezes movement, gravity, and drops until resumed" {
+    let g = Game.new(51)
+    g.active = Piece { kind: KIND_T, rot: 0, x: 3, y: 5 }
+    pause(mut g)
+    assert g.phase == Phase.Paused
+    let x0: i64 = g.active.x
+    let y0: i64 = g.active.y
+    assert !move_left(mut g) && !move_right(mut g) && !rotate_cw(mut g)
+    assert !soft_drop(mut g)
+    hard_drop(mut g)
+    tick(mut g)
+    hold_piece(mut g)
+    assert g.active.x == x0 && g.active.y == y0 && g.active.rot == 0
+    assert g.score == 0 && board_sum(g) == 0 && g.hold == 0
+    resume(mut g)
+    assert g.phase == Phase.Playing
+    tick(mut g)
+    assert g.active.y == y0 + 1
+}
+
+test "gravity tick locks a resting piece and spawns the next one" {
+    let g = Game.new(52)
+    let queued: u8 = preview_kind(g, 0)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 17 }
+    tick(mut g)
+    assert g.active.y == 18 && g.phase == Phase.Playing && board_sum(g) == 0
+    tick(mut g)
+    // At y=18 the O rests on the floor; the next tick locks it.
+    assert board_sum(g) == 4 && g.active.kind == queued && g.active.y == 0
+    assert board_at(g, 4, 18) == KIND_O && board_at(g, 5, 19) == KIND_O
+    assert g.score == 0
+}
+
+test "a blocked spawn after a lock ends the game and ignores further input" {
+    let g = Game.new(53)
+    // Almost-full top rows block every spawn shape but are not clearable rows.
+    fill_row(mut g, 0, 0, 9, KIND_Z)
+    fill_row(mut g, 1, 0, 9, KIND_Z)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 10 }
+    hard_drop(mut g)
+    assert g.phase == Phase.Over
+    let score: u64 = g.score
+    let y: i64 = g.active.y
+    assert !move_left(mut g) && !move_right(mut g) && !rotate_cw(mut g) && !rotate_ccw(mut g)
+    assert !soft_drop(mut g)
+    tick(mut g)
+    hard_drop(mut g)
+    hold_piece(mut g)
+    pause(mut g)
+    assert g.phase == Phase.Over && g.score == score && g.active.y == y
+    assert ghost(g) == g.active
+    let fresh = Game.new(53)
+    assert fresh.phase == Phase.Playing && fresh.score == 0 && board_sum(fresh) == 0
+}
+
+test "gravity gets faster with level and floors at 80 ms" {
+    let g = Game.new(61)
+    g.level = 1
+    assert gravity_ms(g) == 800
+    g.level = 2
+    assert gravity_ms(g) == 730
+    g.level = 10
+    assert gravity_ms(g) == 170
+    g.level = 11
+    assert gravity_ms(g) == 100
+    g.level = 12
+    assert gravity_ms(g) == 80
+    g.level = 99
+    assert gravity_ms(g) == 80
+}
+
+test "every rotation of every piece has four distinct in-box cells" {
+    for kind in 1..=7u64 {
+        for rot in 0..4u64 {
+            let cells = cell_offsets(kind.to_u8(), rot.to_u8())
+            for i in 0..4u64 {
+                assert cells[i].0 >= 0 && cells[i].0 <= 3
+                assert cells[i].1 >= 0 && cells[i].1 <= 3
+                for j in (i + 1)..4u64 {
+                    assert cells[i] != cells[j]
+                }
+            }
+            // The same four offsets come back through piece_cells with x/y added.
+            let p = Piece { kind: kind.to_u8(), rot: rot.to_u8(), x: 2, y: 3 }
+            let abs = piece_cells(p)
+            for i in 0..4u64 {
+                assert abs[i].0 == cells[i].0 + 2 && abs[i].1 == cells[i].1 + 3
+            }
+        }
+    }
+    // Rotation beyond 3 wraps around.
+    let a = cell_offsets(KIND_T, 0)
+    let b = cell_offsets(KIND_T, 4)
+    for i in 0..4u64 { assert a[i] == b[i] }
+}
+
+test "fits rejects walls, floor, and occupied cells but allows the space above row zero" {
+    let g = Game.new(62)
+    assert fits(g, Piece { kind: KIND_O, rot: 0, x: 3, y: 0 })
+    // O lives in local columns 1 and 2 of its 4x4 box.
+    assert fits(g, Piece { kind: KIND_O, rot: 0, x: 7, y: 0 })
+    assert !fits(g, Piece { kind: KIND_O, rot: 0, x: 8, y: 0 })
+    assert fits(g, Piece { kind: KIND_O, rot: 0, x: -1, y: 0 })
+    assert !fits(g, Piece { kind: KIND_O, rot: 0, x: -2, y: 0 })
+    assert !fits(g, Piece { kind: KIND_O, rot: 0, x: 3, y: 19 })
+    assert fits(g, Piece { kind: KIND_O, rot: 0, x: 3, y: 18 })
+    assert !fits(g, Piece { kind: KIND_T, rot: 0, x: -1, y: 0 })
+    assert !fits(g, Piece { kind: KIND_T, rot: 0, x: 8, y: 0 })
+    assert fits(g, Piece { kind: KIND_T, rot: 0, x: 3, y: -1 })
+    // A block at row 1, col 2 stops the flat T at (2, 0), whose left arm is
+    // there, but not the raised T at (2, -1), whose row-1 cells are above row 0.
+    g.board[1 * BOARD_W + 2] = KIND_Z
+    assert !fits(g, Piece { kind: KIND_T, rot: 0, x: 2, y: 0 })
+    assert fits(g, Piece { kind: KIND_T, rot: 0, x: 2, y: -1 })
+}

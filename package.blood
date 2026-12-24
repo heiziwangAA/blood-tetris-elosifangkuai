@@ -1,0 +1,10 @@
+Package {
+    name: "tetris"
+    version: "0.1.0"
+    entry: "tetris.gui.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

@@ -1,0 +1,103 @@
+namespace tetris
+
+priv fn key(code: u32, mods: u8, kind: u8, key: u32, us: Option<u32>) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind, key, us_key: us }
+}
+
+priv fn plain(ch: u8) -> terminal.Event {
+    let c: u32 = ch.to_u32()
+    key(c, 0, terminal.KEY_PRESS, c, Option<u32>.None)
+}
+
+test "arrow keys map to movement, rotation, and soft drop" {
+    assert command_for(key(terminal.KEY_LEFT, 0, terminal.KEY_PRESS, terminal.KEY_LEFT, Option<u32>.None)) == Command.Left
+    assert command_for(key(terminal.KEY_RIGHT, 0, terminal.KEY_PRESS, terminal.KEY_RIGHT, Option<u32>.None)) == Command.Right
+    assert command_for(key(terminal.KEY_UP, 0, terminal.KEY_PRESS, terminal.KEY_UP, Option<u32>.None)) == Command.RotateCw
+    assert command_for(key(terminal.KEY_DOWN, 0, terminal.KEY_PRESS, terminal.KEY_DOWN, Option<u32>.None)) == Command.SoftDrop
+}
+
+test "WASD works by physical position and X/Z rotate both ways" {
+    // Legacy ASCII keys: key holds the unshifted position, even for capitals.
+    assert command_for(plain('a')) == Command.Left
+    assert command_for(plain('d')) == Command.Right
+    assert command_for(plain('w')) == Command.RotateCw
+    assert command_for(plain('s')) == Command.SoftDrop
+    assert command_for(plain('x')) == Command.RotateCw
+    assert command_for(plain('z')) == Command.RotateCcw
+    // Kitty reports the typed capital but keeps the unshifted key and US place.
+    assert command_for(key('X', terminal.MOD_SHIFT, terminal.KEY_PRESS, 'x', Option<u32>.Some('x'))) == Command.RotateCw
+    assert command_for(key('A', terminal.MOD_SHIFT, terminal.KEY_PRESS, 'a', Option<u32>.Some('a'))) == Command.Left
+    // On Dvorak the physical US W types ',', still rotates via us_key.
+    assert command_for(key(',', 0, terminal.KEY_PRESS, ',', Option<u32>.Some('w'))) == Command.RotateCw
+    // A plain comma with no Kitty place information does nothing.
+    assert command_for(plain(',')) == Command.None
+}
+
+test "space hard drops, C holds, P and Escape pause, Enter confirms" {
+    assert command_for(plain(' ')) == Command.HardDrop
+    assert command_for(plain('c')) == Command.Hold
+    assert command_for(plain('p')) == Command.Pause
+    assert command_for(key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, terminal.KEY_ESCAPE, Option<u32>.None)) == Command.Pause
+    assert command_for(key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, terminal.KEY_ENTER, Option<u32>.None)) == Command.Confirm
+}
+
+test "Q, Shift+Q, and Ctrl+C quit" {
+    assert command_for(plain('q')) == Command.Quit
+    assert command_for(key('Q', terminal.MOD_SHIFT, terminal.KEY_PRESS, 'q', Option<u32>.Some('q'))) == Command.Quit
+    assert command_for(key('c', terminal.MOD_CTRL, terminal.KEY_PRESS, 'c', Option<u32>.None)) == Command.Quit
+    assert command_for(key(3, terminal.MOD_CTRL, terminal.KEY_PRESS, 3, Option<u32>.None)) == Command.Quit
+    // Ctrl+C wins over C = hold.
+    assert command_for(key('C', terminal.MOD_CTRL, terminal.KEY_PRESS, 'c', Option<u32>.None)) == Command.Quit
+}
+
+test "R restarts and unbound keys do nothing" {
+    assert command_for(plain('r')) == Command.Restart
+    assert command_for(plain('R')) == Command.Restart
+    assert command_for(plain('k')) == Command.None
+    assert command_for(plain('1')) == Command.None
+    assert command_for(terminal.Event.Resize { cols: 80, rows: 24, width: 0, height: 0, inband: true }) == Command.None
+    assert command_for(terminal.Event.Focus { gained: true }) == Command.None
+}
+
+test "apply_play runs movement and drops while playing and ignores other phases" {
+    let g = Game.new(77)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
+    assert !apply_play(mut g, Command.None)
+    assert apply_play(mut g, Command.Left)
+    assert g.active.x == 2
+    assert apply_play(mut g, Command.SoftDrop)
+    assert g.active.y == 1 && g.score == 1
+    assert apply_play(mut g, Command.HardDrop)
+    assert g.score == 1 + 17 * 2
+    assert g.board[19 * BOARD_W + 3] == KIND_O && g.board[19 * BOARD_W + 4] == KIND_O
+    assert g.phase == Phase.Playing
+
+    pause(mut g)
+    let y: i64 = g.active.y
+    assert !apply_play(mut g, Command.Left)
+    assert !apply_play(mut g, Command.HardDrop)
+    assert !apply_play(mut g, Command.Hold)
+    assert g.active.y == y && g.phase == Phase.Paused
+}
+
+test "apply_play hold only fires once until the next lock" {
+    let g = Game.new(78)
+    let first: u8 = g.active.kind
+    let second: u8 = preview_kind(g, 0)
+    assert apply_play(mut g, Command.Hold)
+    assert g.hold == first && g.active.kind == second && !g.can_hold
+    assert !apply_play(mut g, Command.Hold)
+    assert g.active.kind == second
+    assert apply_play(mut g, Command.HardDrop)
+    assert g.phase == Phase.Playing && g.can_hold
+    assert apply_play(mut g, Command.Hold)
+    assert g.active.kind == first
+}
+
+test "key releases are ignored so Kitty terminals never double-fire" {
+    assert command_for(key(terminal.KEY_LEFT, 0, terminal.KEY_RELEASE, terminal.KEY_LEFT, Option<u32>.None)) == Command.None
+    assert command_for(key(' ', 0, terminal.KEY_RELEASE, ' ', Option<u32>.None)) == Command.None
+    assert command_for(key('q', 0, terminal.KEY_RELEASE, 'q', Option<u32>.None)) == Command.None
+    assert command_for(key('q', 0, terminal.KEY_REPEAT, 'q', Option<u32>.None)) == Command.Quit
+    assert command_for(key(terminal.KEY_LEFT, 0, terminal.KEY_REPEAT, terminal.KEY_LEFT, Option<u32>.None)) == Command.Left
+}

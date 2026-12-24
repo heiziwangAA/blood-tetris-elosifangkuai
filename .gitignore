@@ -1,0 +1,33 @@
+# Blood store and native build output
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/tetris
+
+# Local runtime state
+tetris-best.txt
+
+# Image and video assets stay local; only source, text docs and tests are tracked
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.bmp
+*.ico
+*.tif
+*.tiff
+*.svg
+*.mp4
+*.mov
+*.webm
+*.avi
+*.mkv
+*.m4v
+*.wmv
+.shots/

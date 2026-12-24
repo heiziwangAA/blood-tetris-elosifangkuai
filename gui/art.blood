@@ -1,0 +1,319 @@
+﻿// Painterly pieces for the native graphical front end: palette, glossy gel
+// blocks, animated night-sky backdrop, previews, and line-clear effects.
+// Every canvas stays inside the ui cap (<=128 triangles, <=256 strokes).
+namespace tetris.gui
+
+pub const WIN_W: f32 = 1040.0
+pub const WIN_H: f32 = 740.0
+
+pub const CELL: f32 = 30.0
+pub const TILE: f32 = 26.0
+pub const BOARD_W: f32 = 300.0
+pub const BOARD_H: f32 = 600.0
+pub const BAND_ROWS: u64 = 5
+pub const BAND_H: f32 = 150.0
+pub const CARD_PAD: f32 = 15.0
+pub const BOARD_CARD_W: f32 = 330.0
+pub const BOARD_CARD_H: f32 = 630.0
+
+pub const PREVIEW_CELL: f32 = 16.0
+pub const PREVIEW_TILE: f32 = 13.0
+
+pub const FX_FLASH_NS: u64 = 460_000_000
+pub const FX_PART_NS: u64 = 680_000_000
+
+// --- Palette -----------------------------------------------------------------
+
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+pub fn rgba(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+pub fn with_a(c: ui.Color, a: f32) -> ui.Color { c.with_alpha(a) }
+
+/// Vivid pastel base colour for one tetromino, matching the terminal edition.
+pub fn piece_color(kind: u8) -> ui.Color {
+    if kind == tetris.KIND_I { rgb(0x22d3ee) }
+    else if kind == tetris.KIND_O { rgb(0xfbbf24) }
+    else if kind == tetris.KIND_T { rgb(0xc084fc) }
+    else if kind == tetris.KIND_S { rgb(0x34d399) }
+    else if kind == tetris.KIND_Z { rgb(0xfb7185) }
+    else if kind == tetris.KIND_J { rgb(0x60a5fa) }
+    else if kind == tetris.KIND_L { rgb(0xfb923c) }
+    else { rgb(0x94a3b8) }
+}
+
+priv fn white() -> ui.Color { rgb(0xffffff) }
+priv fn shade() -> ui.Color { rgb(0x030712) }
+
+priv fn lighten(base: ui.Color, t: f32) -> ui.Color {
+    ui.Color.mix_srgb(base, white(), t)
+}
+
+priv fn darken(base: ui.Color, t: f32) -> ui.Color {
+    ui.Color.mix_srgb(base, shade(), t)
+}
+
+// --- Triangle and line helpers ------------------------------------------------
+
+/// Filled quad with per-corner colours (TL, TR, BL, BR) so a single tile has a
+/// soft top-left sheen and a deep bottom-right shade.
+pub fn fill_quad(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, tl: ui.Color, tr: ui.Color, bl: ui.Color, br: ui.Color) {
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x, y + h)
+    let p3 = ui.canvas.Pt.new(x + w, y + h)
+    c.tri(p0, p1, p2, tl, tr, bl, 0u32)
+    c.tri(p1, p3, p2, tr, br, bl, 0u32)
+}
+
+pub fn fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    fill_quad(mut c, x, y, w, h, color, color, color, color)
+}
+
+pub fn stroke(mut c: ui.canvas.Ctx, x1: f32, y1: f32, x2: f32, y2: f32, ink: ui.Color, width: f32) {
+    let st = ui.canvas.StrokeStyle { ink, width, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), st)
+}
+
+// --- Blocks --------------------------------------------------------------------
+
+/// One glossy gel tile at (x, y), sized w by h. `glow` adds a soft halo used for
+/// the falling piece; previews and settled stacks pass false.
+pub fn paint_tile(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, kind: u8, glow: bool) {
+    let base: ui.Color = piece_color(kind)
+    if glow {
+        fill_quad(mut c, x - 2.6, y - 2.6, w + 5.2, h + 5.2, with_a(base, 0.20), with_a(base, 0.20), with_a(base, 0.04), with_a(base, 0.04))
+    }
+    let tl = lighten(base, 0.44)
+    let tr = lighten(base, 0.14)
+    let bl = darken(base, 0.08)
+    let br = darken(base, 0.42)
+    fill_quad(mut c, x, y, w, h, tl, tr, bl, br)
+    let u: f32 = w / 26.0
+    // Top sheen, faint left catch-light, and dark bottom/right rims make the tile read as a physical brick.
+    stroke(mut c, x + 3.2 * u, y + 2.3 * u, x + w - 3.2 * u, y + 2.3 * u, rgba(0xffffff, 0.55), 1.5 * u)
+    stroke(mut c, x + 2.0 * u, y + 4.5 * u, x + 2.0 * u, y + h - 6.5 * u, rgba(0xffffff, 0.15), 1.2 * u)
+    stroke(mut c, x + 2.4 * u, y + h - 1.0 * u, x + w - 2.4 * u, y + h - 1.0 * u, rgba(0x020617, 0.36), 1.4 * u)
+    stroke(mut c, x + w - 1.0 * u, y + 3.2 * u, x + w - 1.0 * u, y + h - 3.2 * u, rgba(0x020617, 0.24), 1.3 * u)
+}
+
+/// Translucent landing ghost: a faint fill plus a soft outline.
+pub fn paint_ghost(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, kind: u8) {
+    let base: ui.Color = piece_color(kind)
+    fill_quad(mut c, x, y, w, h, with_a(base, 0.15), with_a(base, 0.13), with_a(base, 0.05), with_a(base, 0.04))
+    let edge = with_a(base, 0.64)
+    let i: f32 = 1.2
+    stroke(mut c, x + i, y + i, x + w - i, y + i, edge, 1.6)
+    stroke(mut c, x + i, y + h - i, x + w - i, y + h - i, edge, 1.6)
+    stroke(mut c, x + i, y + i, x + i, y + h - i, edge, 1.6)
+    stroke(mut c, x + w - i, y + i, x + w - i, y + h - i, edge, 1.6)
+}
+
+// --- Board ---------------------------------------------------------------------
+
+/// One 300x150 band of the well: gradient floor, fine grid and settled blocks.
+pub fn paint_board_band(mut c: ui.canvas.Ctx, game: tetris.Game, band: u64) {
+    let t0: f32 = band.to_f32() / 4.0
+    let t1: f32 = (band + 1).to_f32() / 4.0
+    let top: ui.Color = ui.Color.mix_srgb(rgb(0x070c1b), rgb(0x0b1227), t0)
+    let bot: ui.Color = ui.Color.mix_srgb(rgb(0x070c1b), rgb(0x0b1227), t1)
+    fill_quad(mut c, 0.0, 0.0, BOARD_W, BAND_H, top, top, bot, bot)
+
+    let grid = rgba(0x94a3b8, 0.075)
+    for col in 0..=10u64 {
+        let x: f32 = col.to_f32() * CELL
+        stroke(mut c, x, 0.0, x, BAND_H, grid, 1.0)
+    }
+    for k in 0..=4u64 {
+        let y: f32 = k.to_f32() * CELL
+        stroke(mut c, 0.0, y, BOARD_W, y, grid, 1.0)
+    }
+    if band == 3 {
+        stroke(mut c, 0.0, BAND_H, BOARD_W, BAND_H, grid, 1.0)
+    }
+
+    let base_row: u64 = band * BAND_ROWS
+    for ly in 0..BAND_ROWS {
+        let y: u64 = base_row + ly
+        for col in 0..BOARD_W_U64 {
+            let kind: u8 = game.board[y * BOARD_W_U64 + col]
+            if kind != 0 {
+                paint_tile(mut c, col.to_f32() * CELL + 2.0, ly.to_f32() * CELL + 2.0, TILE, TILE, kind, false)
+            }
+        }
+    }
+}
+
+const BOARD_W_U64: u64 = 10
+
+/// Piece, landing ghost, row-clear flash and sparks, drawn over the four bands
+/// in one 300x600 canvas.
+pub fn paint_board_fx(mut c: ui.canvas.Ctx, now_ns: u64, game: tetris.Game, started: bool, fx_at_ns: u64) {
+    if started && game.phase != tetris.Phase.Over {
+        let shadow_cells = tetris.piece_cells(tetris.ghost(game))
+        for i in 0..4u64 {
+            let cell = shadow_cells[i]
+            if cell.1 >= 0 && cell.1 < 20 && cell.0 >= 0 && cell.0 < 10 {
+                let x: f32 = cell.0.to_f32() * CELL + 2.0
+                let y: f32 = cell.1.to_f32() * CELL + 2.0
+                paint_ghost(mut c, x, y, TILE, TILE, game.active.kind)
+            }
+        }
+        let active_cells = tetris.piece_cells(game.active)
+        for i in 0..4u64 {
+            let cell = active_cells[i]
+            if cell.1 >= 0 && cell.1 < 20 && cell.0 >= 0 && cell.0 < 10 {
+                let x: f32 = cell.0.to_f32() * CELL + 2.0
+                let y: f32 = cell.1.to_f32() * CELL + 2.0
+                paint_tile(mut c, x, y, TILE, TILE, game.active.kind, true)
+            }
+        }
+    }
+
+    if fx_at_ns == 0 || now_ns < fx_at_ns || game.last_clear == 0 { return }
+    let age: u64 = now_ns - fx_at_ns
+    let mask: u32 = game.last_clear_rows
+
+    if age < FX_FLASH_NS {
+        let p: f32 = age.to_f32() / FX_FLASH_NS.to_f32()
+        let fade: f32 = 1.0 - p
+        let alpha: f32 = fade * fade * 0.86
+        let warm = rgb(0xfff3c4)
+        let clear = with_a(warm, 0.0)
+        let hot = with_a(warm, alpha)
+        for y in 0..20u64 {
+            if ((mask >> y.to_u32()) & 1u32) != 0 {
+                let py: f32 = y.to_f32() * CELL + 2.0
+                fill_quad(mut c, 0.0, py, 150.0, 26.0, clear, hot, clear, hot)
+                fill_quad(mut c, 150.0, py, 150.0, 26.0, hot, clear, hot, clear)
+                stroke(mut c, 8.0, py + 13.0, 292.0, py + 13.0, rgba(0xffffff, alpha * 0.9), 2.0)
+            }
+        }
+    }
+
+    if age < FX_PART_NS {
+        let p: f32 = age.to_f32() / FX_PART_NS.to_f32()
+        let fade: f32 = 1.0 - p
+        for y in 0..20u64 {
+            if ((mask >> y.to_u32()) & 1u32) != 0 {
+                for i in 0..5u64 {
+                    let seed: u64 = y * 977 + i * 131 + 7
+                    let x0: f32 = 20.0 + hash01(seed * 13 + 5) * 260.0
+                    let vx: f32 = (hash01(seed * 5 + 2) - 0.5) * 250.0
+                    let vy: f32 = -55.0 - hash01(seed * 7 + 3) * 150.0
+                    let size: f32 = 4.0 + hash01(seed * 11 + 4) * 4.5
+                    let px: f32 = x0 + vx * p
+                    let py: f32 = (y.to_f32() + 0.5) * CELL + vy * p + 165.0 * p * p
+                    let sz: f32 = size * (1.0 - 0.55 * p)
+                    let col: ui.Color = match (i + y) % 4u64 {
+                        0 => rgb(0xfde68a),
+                        1 => rgb(0x67e8f9),
+                        2 => rgb(0xf9a8d4),
+                        _ => rgb(0xffffff),
+                    }
+                    fill_quad(
+                        mut c, px - sz * 0.5, py - sz * 0.5, sz, sz,
+                        with_a(col, 0.95 * fade), with_a(col, 0.28 * fade),
+                        with_a(col, 0.28 * fade), with_a(col, 0.05 * fade),
+                    )
+                }
+            }
+        }
+    }
+}
+
+// --- Previews and logo ----------------------------------------------------------
+
+/// Centres a piece's spawn orientation inside a box_w x box_h preview well.
+pub fn paint_preview(mut c: ui.canvas.Ctx, kind: u8, box_w: f32, box_h: f32) {
+    if kind == 0 { return }
+    let cells = tetris.cell_offsets(kind, 0u8)
+    let min_x: i64 = 99
+    let max_x: i64 = -99
+    let min_y: i64 = 99
+    let max_y: i64 = -99
+    for i in 0..4u64 {
+        let cell = cells[i]
+        if cell.0 < min_x { min_x = cell.0 }
+        if cell.0 > max_x { max_x = cell.0 }
+        if cell.1 < min_y { min_y = cell.1 }
+        if cell.1 > max_y { max_y = cell.1 }
+    }
+    let w: f32 = (max_x - min_x + 1).to_f32() * PREVIEW_CELL
+    let h: f32 = (max_y - min_y + 1).to_f32() * PREVIEW_CELL
+    let ox: f32 = (box_w - w) * 0.5
+    let oy: f32 = (box_h - h) * 0.5
+    for i in 0..4u64 {
+        let cell = cells[i]
+        let x: f32 = ox + (cell.0 - min_x).to_f32() * PREVIEW_CELL + 1.5
+        let y: f32 = oy + (cell.1 - min_y).to_f32() * PREVIEW_CELL + 1.5
+        paint_tile(mut c, x, y, PREVIEW_TILE, PREVIEW_TILE, kind, false)
+    }
+}
+
+/// Four gel tiles in a 2x2 badge for the header.
+pub fn paint_logo(mut c: ui.canvas.Ctx) {
+    let s: f32 = 15.0
+    paint_tile(mut c, 1.0, 1.0, s, s, tetris.KIND_I, false)
+    paint_tile(mut c, 19.0, 1.0, s, s, tetris.KIND_T, false)
+    paint_tile(mut c, 1.0, 19.0, s, s, tetris.KIND_Z, false)
+    paint_tile(mut c, 19.0, 19.0, s, s, tetris.KIND_O, false)
+}
+
+// --- Animated backdrop ------------------------------------------------------------
+
+@overflow(wrap)
+priv fn hash01(seed: u64) -> f32 {
+    let x: u64 = seed * 6364136223846793005 + 1442695040888963407
+    let v: u64 = (x >> 40) & 0xFFFFFF
+    v.to_f32() / 16777215.0
+}
+
+/// Deep midnight gradient, two breathing aurora orbs and a handful of drifting
+/// star specks. About 86 triangles: comfortably inside one canvas budget.
+pub fn paint_backdrop(mut c: ui.canvas.Ctx, t: ui.Time, w: f32, h: f32) {
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let top = rgb(0x060a17)
+    let bottom = rgb(0x0e1328)
+    let bands: u64 = 8
+    for i in 0..bands {
+        let y0: f32 = h * i.to_f32() / bands.to_f32()
+        let y1: f32 = h * (i + 1).to_f32() / bands.to_f32()
+        let c0: ui.Color = ui.Color.mix_srgb(top, bottom, i.to_f32() / bands.to_f32())
+        let c1: ui.Color = ui.Color.mix_srgb(top, bottom, (i + 1).to_f32() / bands.to_f32())
+        fill_quad(mut c, 0.0, y0, w, y1 - y0, c0, c0, c1, c1)
+    }
+
+    let sec: f32 = ui.Time.seconds(t).to_f32()
+    let pulse: f32 = 0.5 + 0.5 * std.f32.sin(sec * 0.55)
+    orb(mut c, w * 0.10, h * 0.08, 360.0, rgba(0x22d3ee, 0.10 + 0.03 * pulse), 18u64)
+    orb(mut c, w * 0.93, h * 0.92, 390.0, rgba(0x8b5cf6, 0.11 + 0.03 * (1.0 - pulse)), 18u64)
+    orb(mut c, w * 0.58, h * 0.42, 320.0, rgba(0x0ea5e9, 0.035), 14u64)
+
+    let stars: u64 = 16
+    let span: f32 = h + 60.0
+    for i in 0..stars {
+        let base_x: f32 = hash01(i * 17 + 3) * w
+        let base_y: f32 = hash01(i * 29 + 11) * span
+        let speed: f32 = 2.0 + hash01(i * 7 + 5) * 5.0
+        let raw: f32 = base_y - sec * speed
+        let y: f32 = raw - std.f32.floor(raw / span) * span - 30.0
+        let twinkle: f32 = 0.35 + 0.65 * (0.5 + 0.5 * std.f32.sin(sec * (0.8 + hash01(i * 3 + 9)) + i.to_f32()))
+        let size: f32 = 1.6 + hash01(i * 13 + 1) * 2.2
+        let col: ui.Color = if i % 3 == 0 { rgb(0xa5f3fc) } else if i % 3 == 1 { rgb(0xddd6fe) } else { rgb(0xffffff) }
+        fill_rect(mut c, base_x, y, size, size, with_a(col, 0.22 * twinkle))
+    }
+}
+
+priv fn orb(mut c: ui.canvas.Ctx, cx: f32, cy: f32, radius: f32, glow: ui.Color, segs: u64) {
+    let center = ui.canvas.Pt.new(cx, cy)
+    let edge = with_a(glow, 0.0)
+    let tau: f32 = 6.2831855
+    for k in 0..segs {
+        let a0: f32 = tau * k.to_f32() / segs.to_f32()
+        let a1: f32 = tau * (k + 1).to_f32() / segs.to_f32()
+        let p0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * radius, cy + std.f32.sin(a0) * radius)
+        let p1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * radius, cy + std.f32.sin(a1) * radius)
+        c.tri(center, p0, p1, glow, edge, edge, 0u32)
+    }
+}

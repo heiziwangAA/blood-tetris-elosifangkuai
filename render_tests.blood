@@ -1,0 +1,253 @@
+namespace tetris
+
+priv fn grid_of(cols: u64, rows: u64) -> terminal.Grid {
+    terminal.new_grid(cols, rows)
+}
+
+priv fn row_text(g: terminal.Grid, row: u64) -> str {
+    let s = ""
+    for x in 0..g.cols { s.push(terminal.cell_text(g, x, row)) }
+    s
+}
+
+priv fn board_cell_col(x: u64) -> u64 { 2 + x * 3 }
+priv fn board_cell_row(y: u64) -> u64 { 1 + y }
+
+priv fn fg_at(g: terminal.Grid, col: u64, row: u64) -> terminal.Color {
+    terminal.cell_style(g, col, row).fg
+}
+
+priv fn bg_at(g: terminal.Grid, col: u64, row: u64) -> terminal.Color {
+    terminal.cell_style(g, col, row).bg
+}
+
+test "an 80x24 Chinese frame shows the title, empty board, panel and all controls" {
+    let grid = grid_of(80, 24)
+    let g = Game.new(101)
+    draw_game(mut grid, g, 0)
+
+    let top = row_text(grid, 0)
+    assert top.contains("BLOOD 俄罗斯方块")
+    assert terminal.cell_text(grid, 1, 0) == "╔"
+    assert terminal.cell_text(grid, 32, 0) == "╗"
+    assert terminal.cell_text(grid, 33, 0) == "│"
+    assert terminal.cell_text(grid, 1, 21) == "╚"
+    assert terminal.cell_text(grid, 32, 21) == "╝"
+    assert terminal.cell_text(grid, 1, 10) == "║"
+    assert terminal.cell_text(grid, 32, 10) == "║"
+
+    // Chinese labels use double-width cells: 俄 starts at col 41 and its
+    // continuation cell at col 42 holds no separate glyph.
+    assert terminal.cell_text(grid, 35, 0) == "B"
+    assert terminal.cell_text(grid, 40, 0) == " "
+    assert terminal.cell_text(grid, 41, 0) == "俄"
+    assert terminal.cell_text(grid, 42, 0) == ""
+    assert terminal.cell_text(grid, 43, 0) == "罗"
+
+    assert row_text(grid, 2).contains("暂存")
+    assert row_text(grid, 3).contains("（暂无）")
+    assert row_text(grid, 6).contains("接下来")
+    assert row_text(grid, 17).contains("得分")
+    assert row_text(grid, 20).contains("最高分")
+    assert row_text(grid, 18).contains("0")
+    assert row_text(grid, 21).contains("0")
+
+    // Footer controls are fully visible even at the minimum width.
+    let keys = row_text(grid, 22)
+    assert keys.contains("P 暂停") && keys.contains("R 重开") && keys.contains("Q 退出")
+    let help = row_text(grid, 23)
+    assert help.contains("←→/AD 移动")
+    assert help.contains("↑/X/W 顺时针")
+    assert help.contains("Z 逆时针")
+    assert help.contains("↓/S 软降")
+    assert help.contains("空格 硬降")
+    assert help.contains("C 暂存")
+    // The panel status row is blank while playing with no clear.
+    assert terminal.cell_text(grid, 35, 22) == " "
+    // The rightmost column is left as margin.
+    assert terminal.cell_text(grid, 79, 0) == " "
+
+    // Title colours and weight.
+    assert fg_at(grid, 35, 0) == terminal.rgb(248, 113, 113)
+    assert (terminal.cell_style(grid, 35, 0).attr.bits & terminal.ATTR_BOLD.bits) != 0
+    assert fg_at(grid, 41, 0) == terminal.rgb(34, 211, 238)
+    assert fg_at(grid, 43, 0) == terminal.rgb(34, 211, 238)
+    assert (terminal.cell_style(grid, 41, 0).attr.bits & terminal.ATTR_BOLD.bits) != 0
+
+    // An empty board cell has the dot ink on the board background.
+    assert terminal.cell_text(grid, board_cell_col(0), board_cell_row(0)) == "·"
+    assert fg_at(grid, board_cell_col(0), board_cell_row(0)) == terminal.rgb(38, 50, 76)
+    assert bg_at(grid, board_cell_col(0), board_cell_row(0)) == terminal.rgb(12, 17, 30)
+    assert terminal.cell_text(grid, board_cell_col(9), board_cell_row(19)) == "·"
+}
+
+test "the active piece and its ghost land on the right cells with their colours" {
+    let grid = grid_of(80, 24)
+    let g = Game.new(7)
+    g.active = Piece { kind: KIND_I, rot: 0, x: 0, y: 0 }
+    draw_game(mut grid, g, 0)
+
+    // I horizontal at x=0, y=0 occupies board row 1, columns 0..3.
+    for x in 0..4u64 {
+        let col = board_cell_col(x)
+        let row = board_cell_row(1)
+        assert terminal.cell_text(grid, col, row) == "█"
+        assert terminal.cell_text(grid, col + 1, row) == "█"
+        assert terminal.cell_text(grid, col + 2, row) == " "
+        assert fg_at(grid, col, row) == terminal.rgb(34, 211, 238)
+        assert bg_at(grid, col, row) == terminal.rgb(12, 17, 30)
+    }
+    // Column 4 on that row is still empty.
+    assert terminal.cell_text(grid, board_cell_col(4), board_cell_row(1)) == "·"
+
+    // Ghost rests on the floor (y=18, cells on board row 19) and uses the dim shade.
+    for x in 0..4u64 {
+        let col = board_cell_col(x)
+        let row = board_cell_row(19)
+        assert terminal.cell_text(grid, col, row) == "░"
+        assert fg_at(grid, col, row) == terminal.rgb(21, 94, 117)
+        assert bg_at(grid, col, row) == terminal.rgb(12, 17, 30)
+    }
+}
+
+test "a hard-dropped piece becomes a solid block on the floor" {
+    let grid = grid_of(80, 24)
+    let g = Game.new(8)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
+    hard_drop(mut g)
+    draw_game(mut grid, g, 0)
+    // O lands at board cells (4,18), (5,18), (4,19), (5,19).
+    assert terminal.cell_text(grid, board_cell_col(4), board_cell_row(18)) == "█"
+    assert fg_at(grid, board_cell_col(4), board_cell_row(18)) == terminal.rgb(250, 204, 21)
+    assert terminal.cell_text(grid, board_cell_col(5), board_cell_row(19)) == "█"
+    assert fg_at(grid, board_cell_col(5), board_cell_row(19)) == terminal.rgb(250, 204, 21)
+    // The old landing cells of O at row 19 cols 3 and 6 are empty.
+    assert terminal.cell_text(grid, board_cell_col(3), board_cell_row(19)) == "·"
+    assert terminal.cell_text(grid, board_cell_col(6), board_cell_row(19)) == "·"
+}
+
+test "hold and the three next previews draw with the right piece colours" {
+    let grid = grid_of(80, 24)
+    let g = Game.new(11)
+    let first: u8 = g.active.kind
+    hold_piece(mut g)
+    draw_game(mut grid, g, 0)
+
+    // Hold preview at x=35, y=3.
+    let held = cell_offsets(first, 0u8)
+    let hc = 35 + held[0].0.to_u64() * 3
+    let hr = 3 + held[0].1.to_u64()
+    assert terminal.cell_text(grid, hc, hr) == "█"
+    assert fg_at(grid, hc, hr) == piece_color(first)
+    assert !row_text(grid, 3).contains("（暂无）")
+
+    // Next previews at y=7, 10 and 13.
+    for slot in 0..3u64 {
+        let kind = preview_kind(g, slot)
+        assert kind >= 1 && kind <= 7
+        let cells = cell_offsets(kind, 0u8)
+        let col = 35 + cells[0].0.to_u64() * 3
+        let row = 7 + slot * 3 + cells[0].1.to_u64()
+        assert terminal.cell_text(grid, col, row) == "█"
+        assert fg_at(grid, col, row) == piece_color(kind)
+    }
+}
+
+test "paused and game-over states paint their Chinese banner and hide input" {
+    let grid = grid_of(80, 24)
+    let g = Game.new(15)
+    g.active = Piece { kind: KIND_T, rot: 0, x: 3, y: 0 }
+    pause(mut g)
+    draw_game(mut grid, g, 0)
+    assert row_text(grid, 22).contains("已暂停  P 或 回车 继续")
+    assert fg_at(grid, 35, 22) == terminal.rgb(250, 204, 21)
+    // The active piece stays visible while paused: T at row 0 col 4.
+    assert terminal.cell_text(grid, board_cell_col(4), board_cell_row(0)) == "█"
+    assert fg_at(grid, board_cell_col(4), board_cell_row(0)) == terminal.rgb(192, 132, 252)
+
+    resume(mut g)
+    g.phase = Phase.Over
+    draw_game(mut grid, g, 0)
+    assert row_text(grid, 22).contains("游戏结束  回车/R 重开")
+    assert fg_at(grid, 35, 22) == terminal.rgb(248, 113, 113)
+    // Once over, the active piece is no longer drawn on the empty board.
+    assert terminal.cell_text(grid, board_cell_col(4), board_cell_row(0)) == "·"
+}
+
+test "score, lines, level, best, and last-clear tags are shown in the panel" {
+    let grid = grid_of(80, 24)
+    let g = Game.new(19)
+    g.score = 123456
+    g.lines = 27
+    g.level = 3
+    g.last_clear = 4
+    draw_game(mut grid, g, 999999)
+    assert row_text(grid, 18).contains("123456")
+    assert row_text(grid, 19).contains("消行 27   等级 3")
+    assert row_text(grid, 21).contains("999999")
+    assert fg_at(grid, 35, 21) == terminal.rgb(250, 204, 21)
+    assert terminal.cell_text(grid, 35, 22) == "四"
+    assert row_text(grid, 22).contains("四行消除！")
+    assert fg_at(grid, 35, 22) == terminal.rgb(250, 204, 21)
+
+    g.last_clear = 3
+    draw_game(mut grid, g, 999999)
+    assert row_text(grid, 22).contains("消 3 行")
+    assert fg_at(grid, 35, 22) == terminal.rgb(74, 222, 128)
+    g.last_clear = 2
+    draw_game(mut grid, g, 999999)
+    assert row_text(grid, 22).contains("消 2 行")
+    assert fg_at(grid, 35, 22) == terminal.rgb(34, 211, 238)
+    g.last_clear = 1
+    draw_game(mut grid, g, 999999)
+    assert row_text(grid, 22).contains("消 1 行")
+    assert fg_at(grid, 35, 22) == terminal.rgb(229, 236, 246)
+    g.last_clear = 0
+    draw_game(mut grid, g, 999999)
+    assert terminal.cell_text(grid, 35, 22) == " "
+}
+
+test "smaller terminals get a Chinese resize hint instead of a clipped board" {
+    let small = grid_of(63, 24)
+    let g = Game.new(3)
+    draw_game(mut small, g, 0)
+    let title = row_text(small, 1)
+    assert title.contains("终端窗口太小")
+    assert !row_text(small, 0).contains("BLOOD")
+    assert row_text(small, 3).contains("BLOOD 俄罗斯方块需要至少 64 x 24 的窗口。")
+    assert row_text(small, 4).contains("放大窗口后按 P 继续，按 Q 退出。")
+    assert !row_text(small, 22).contains("P 暂停")
+    assert terminal.cell_text(small, 2, 1) == "终"
+    assert fg_at(small, 2, 1) == terminal.rgb(248, 113, 113)
+
+    let short = grid_of(80, 23)
+    draw_game(mut short, g, 0)
+    assert row_text(short, 1).contains("终端窗口太小")
+    assert !row_text(short, 0).contains("BLOOD")
+}
+
+test "the exact minimum 64x24 still renders every Chinese label and the full help line" {
+    let grid = grid_of(64, 24)
+    let g = Game.new(4)
+    draw_game(mut grid, g, 0)
+    let top = row_text(grid, 0)
+    assert top.contains("BLOOD")
+    assert top.contains("俄罗斯方块")
+    // The 63-cell help line starts at column 1 and ends exactly at column 63
+    // on a 64-column terminal, so nothing is cut off.
+    let help = row_text(grid, 23)
+    assert help.contains("←→/AD 移动")
+    assert help.contains("空格 硬降")
+    assert help.contains("C 暂存")
+    assert terminal.cell_text(grid, 62, 23) == "存"
+    assert terminal.cell_text(grid, 63, 23) == ""
+    let keys = row_text(grid, 22)
+    assert keys.contains("P 暂停") && keys.contains("R 重开") && keys.contains("Q 退出")
+    assert row_text(grid, 17).contains("得分")
+    assert row_text(grid, 20).contains("最高分")
+    assert terminal.cell_text(grid, 62, 0) == " "
+    assert terminal.cell_text(grid, 63, 0) == " "
+    // No board cell spills past the right frame.
+    assert terminal.cell_text(grid, 32, 10) == "║"
+    assert terminal.cell_text(grid, 33, 10) == "│"
+}

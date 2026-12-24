@@ -1,0 +1,224 @@
+namespace tetris.gui
+
+priv fn started(seed: u64, best: u64, now: u64) -> State {
+    let g = tetris.Game.new(seed)
+    let s = new_state(move g, best)
+    update(mut s, Msg.Confirm, now)
+    s
+}
+
+test "numbers are grouped with thousands separators" {
+    assert fmt_num(0) == "0"
+    assert fmt_num(7) == "7"
+    assert fmt_num(999) == "999"
+    assert fmt_num(1000) == "1,000"
+    assert fmt_num(12345) == "12,345"
+    assert fmt_num(123456) == "123,456"
+    assert fmt_num(1234567) == "1,234,567"
+    assert fmt_num(999999999) == "999,999,999"
+}
+
+test "the ready state ignores gravity and gameplay keys until Confirm" {
+    let g = tetris.Game.new(11)
+    let s = new_state(move g, 0)
+    assert !s.started && !s.ticking && s.game.phase == tetris.Phase.Playing
+    let x0: i64 = s.game.active.x
+    let y0: i64 = s.game.active.y
+    update(mut s, Msg.Left, 1_000_000_000)
+    update(mut s, Msg.HardDrop, 1_100_000_000)
+    update(mut s, Msg.TogglePause, 1_200_000_000)
+    update(mut s, Msg.Tick, 5_000_000_000)
+    assert !s.started && !s.ticking && s.game.phase == tetris.Phase.Playing
+    assert s.game.active.x == x0 && s.game.active.y == y0 && s.game.score == 0
+    assert s.game.board.len() == 200
+
+    let t: u64 = 1_000_000_000
+    update(mut s, Msg.Confirm, t)
+    assert s.started && s.ticking && s.game.phase == tetris.Phase.Playing
+    assert s.next_fall_ns == t + 800_000_000
+    assert s.record_before == 0 && !s.new_record
+    // Confirm while already playing is a no-op.
+    update(mut s, Msg.Confirm, t + 1_000_000)
+    assert s.game.active.y == y0
+}
+
+test "Tick advances gravity only when the level deadline arrives" {
+    let t: u64 = 2_000_000_000
+    let s = started(12, 0, t)
+    let y0: i64 = s.game.active.y
+    assert s.next_fall_ns == t + 800_000_000
+    update(mut s, Msg.Tick, t + 100_000_000)
+    assert s.game.active.y == y0
+    update(mut s, Msg.Tick, t + 799_999_999)
+    assert s.game.active.y == y0
+    update(mut s, Msg.Tick, t + 800_000_000)
+    assert s.game.active.y == y0 + 1
+    assert s.next_fall_ns == t + 800_000_000 + 800_000_000
+    update(mut s, Msg.Tick, t + 1_000_000_000)
+    assert s.game.active.y == y0 + 1
+}
+
+test "movement, rotation, hold and hard drop drive the shared game rules" {
+    let t: u64 = 3_000_000_000
+    let s = started(13, 0, t)
+    s.game.active = tetris.Piece { kind: tetris.KIND_T, rot: 0, x: 3, y: 5 }
+    update(mut s, Msg.Left, t + 10_000_000)
+    assert s.game.active.x == 2
+    update(mut s, Msg.Right, t + 20_000_000)
+    assert s.game.active.x == 3
+    update(mut s, Msg.RotateCw, t + 30_000_000)
+    assert s.game.active.rot == 1
+    update(mut s, Msg.RotateCcw, t + 40_000_000)
+    assert s.game.active.rot == 0
+    update(mut s, Msg.SoftDrop, t + 50_000_000)
+    assert s.game.active.y == 6 && s.game.score == 1
+    assert s.next_fall_ns == t + 50_000_000 + 800_000_000
+    assert s.best == 1
+
+    let first: u8 = s.game.active.kind
+    let ahead: u8 = tetris.preview_kind(s.game, 0)
+    update(mut s, Msg.Hold, t + 60_000_000)
+    assert s.game.hold == first && s.game.active.kind == ahead && !s.game.can_hold
+    update(mut s, Msg.Hold, t + 70_000_000)
+    assert s.game.hold == first && s.game.active.kind == ahead
+    update(mut s, Msg.HardDrop, t + 80_000_000)
+    assert s.game.score > 1 && s.best == s.game.score
+    assert s.game.can_hold
+    assert s.next_fall_ns == t + 80_000_000 + 800_000_000
+}
+
+test "pause freezes the board and resume gives a full gravity beat" {
+    let t: u64 = 4_000_000_000
+    let s = started(14, 9, t)
+    s.next_fall_ns = t + 100_000_000
+    update(mut s, Msg.TogglePause, t + 50_000_000)
+    assert s.game.phase == tetris.Phase.Paused
+    let x0: i64 = s.game.active.x
+    let y0: i64 = s.game.active.y
+    update(mut s, Msg.Tick, t + 10_000_000_000)
+    update(mut s, Msg.Left, t + 10_000_000_000)
+    update(mut s, Msg.HardDrop, t + 10_000_000_000)
+    assert s.game.phase == tetris.Phase.Paused
+    assert s.game.active.x == x0 && s.game.active.y == y0 && s.game.score == 0
+    // Escape / P is a toggle, and so is a second TogglePause click.
+    update(mut s, Msg.TogglePause, t + 20_000_000_000)
+    assert s.game.phase == tetris.Phase.Playing
+    assert s.next_fall_ns == t + 20_000_000_000 + 800_000_000
+    update(mut s, Msg.Tick, t + 20_500_000_000)
+    assert s.game.active.y == y0
+    update(mut s, Msg.Tick, t + 20_800_000_000)
+    assert s.game.active.y == y0 + 1
+}
+
+test "a hard drop that tops out records a new record and Confirm starts a clean round" {
+    let t: u64 = 5_000_000_000
+    let s = started(15, 0, t)
+    // Almost-fill the top rows without completing them; every spawn shape is blocked.
+    for x in 0..9u64 {
+        s.game.board[x] = tetris.KIND_Z
+        s.game.board[10 + x] = tetris.KIND_Z
+    }
+    s.game.active = tetris.Piece { kind: tetris.KIND_O, rot: 0, x: 3, y: 10 }
+    update(mut s, Msg.HardDrop, t + 100_000_000)
+    assert s.game.phase == tetris.Phase.Over
+    assert s.game.score > 0 && s.best == s.game.score
+    assert s.new_record
+    assert s.pending_save
+    let old_best: u64 = s.best
+    let old_score: u64 = s.game.score
+    // Gameplay keys are ignored while over.
+    update(mut s, Msg.Left, t + 200_000_000)
+    update(mut s, Msg.HardDrop, t + 210_000_000)
+    assert s.game.phase == tetris.Phase.Over && s.game.score == old_score
+
+    update(mut s, Msg.Confirm, t + 300_000_000)
+    assert s.game.phase == tetris.Phase.Playing && s.game.score == 0 && s.game.lines == 0
+    assert s.game.active.y == 0 && s.game.board.len() == 200
+    assert s.best == old_best && s.record_before == old_best && !s.new_record
+    assert s.next_fall_ns == t + 300_000_000 + 800_000_000
+}
+
+test "a round that does not beat the saved best is not flagged as a new record" {
+    let t: u64 = 6_000_000_000
+    let s = started(16, 500, t)
+    s.game.active = tetris.Piece { kind: tetris.KIND_I, rot: 0, x: 3, y: 0 }
+    for x in 0..9u64 {
+        s.game.board[x] = tetris.KIND_Z
+        s.game.board[10 + x] = tetris.KIND_Z
+    }
+    update(mut s, Msg.HardDrop, t + 50_000_000)
+    assert s.game.phase == tetris.Phase.Over
+    assert s.game.score > 0 && s.game.score < 500
+    assert s.best == 500 && !s.new_record
+    // The first score in a round with no previous best still counts as a record.
+    let t2: u64 = 7_000_000_000
+    let s2 = started(17, 0, t2)
+    s2.game.active = tetris.Piece { kind: tetris.KIND_I, rot: 0, x: 3, y: 0 }
+    for x in 0..9u64 {
+        s2.game.board[x] = tetris.KIND_Z
+        s2.game.board[10 + x] = tetris.KIND_Z
+    }
+    update(mut s2, Msg.HardDrop, t2 + 50_000_000)
+    assert s2.game.phase == tetris.Phase.Over && s2.best > 0 && s2.new_record
+}
+
+test "clearing a line sets the effect fields and reaching level 2 speeds gravity up" {
+    let t: u64 = 8_000_000_000
+    let s = started(18, 0, t)
+    s.game.lines = 9
+    s.game.level = 1
+    for x in 1..10u64 { s.game.board[19 * 10 + x] = 2 }
+    s.game.active = tetris.Piece { kind: tetris.KIND_I, rot: 1, x: -2, y: 0 }
+    update(mut s, Msg.HardDrop, t + 100_000_000)
+    assert s.game.lines == 10 && s.game.level == 2
+    assert s.game.last_clear == 1
+    assert s.game.last_clear_rows == (1u32 << 19u32)
+    assert s.fx_at_ns == t + 100_000_000
+    // 16 cells of hard drop (32) plus 100 x level 1 for the line.
+    assert s.fx_gain == 132 && s.game.score == 132 && s.best == 132
+    assert s.levelup_at_ns == t + 100_000_000 && s.levelup_level == 2
+    assert s.next_fall_ns == t + 100_000_000 + 730_000_000
+}
+
+test "Quit marks an unsaved best for persistence without touching the game" {
+    let t: u64 = 9_000_000_000
+    let s = started(19, 0, t)
+    s.game.active = tetris.Piece { kind: tetris.KIND_I, rot: 0, x: 3, y: 0 }
+    s.last_save_ns = t
+    update(mut s, Msg.HardDrop, t + 10_000_000)
+    assert s.best == 36
+    // Within the throttling window, the disk write waits.
+    assert !s.pending_save
+    update(mut s, Msg.Quit, t + 20_000_000)
+    assert s.pending_save && s.game.phase == tetris.Phase.Playing && s.game.score == 36
+}
+
+test "the native frame builder draws ready, playing, paused and over states headlessly" {
+    let t: u64 = 10_000_000_000
+    let ready = started(21, 1234, t)
+    let w = ui.Scene.open<Msg>(128u64, WIN_W, WIN_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(ready, mut sh, ui.OutlineText {}, draw)
+    update(mut ready, Msg.TogglePause, t + 100_000_000)
+    let _ = w.step_with(ready, mut sh, ui.OutlineText {}, draw)
+    update(mut ready, Msg.TogglePause, t + 200_000_000)
+    ready.game.active = tetris.Piece { kind: tetris.KIND_T, rot: 0, x: 3, y: 10 }
+    update(mut ready, Msg.HardDrop, t + 300_000_000)
+    let _ = w.step_with(ready, mut sh, ui.OutlineText {}, draw)
+    // A line-clear frame with both popups active and a level-up.
+    ready.game.lines = 9
+    ready.game.level = 1
+    for x in 1..10u64 { ready.game.board[19 * 10 + x] = 2 }
+    ready.game.active = tetris.Piece { kind: tetris.KIND_I, rot: 1, x: -2, y: 0 }
+    update(mut ready, Msg.HardDrop, t + 400_000_000)
+    let _ = w.step_with(ready, mut sh, ui.OutlineText {}, draw)
+    // Game over frame.
+    for x in 0..9u64 {
+        ready.game.board[x] = 1
+        ready.game.board[10 + x] = 1
+    }
+    ready.game.active = tetris.Piece { kind: tetris.KIND_O, rot: 0, x: 3, y: 10 }
+    update(mut ready, Msg.HardDrop, t + 500_000_000)
+    assert ready.game.phase == tetris.Phase.Over
+    let _ = w.step_with(ready, mut sh, ui.OutlineText {}, draw)
+}

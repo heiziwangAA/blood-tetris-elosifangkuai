@@ -1,0 +1,88 @@
+// Maps terminal key events to game commands. Arrow keys and physical WASD
+// positions work in any keyboard layout reported by the terminal; letters
+// for one-shot actions match what the layout types.
+namespace tetris
+
+@derive(Copy, Eq, Show)
+pub enum Command {
+    None,
+    Left,
+    Right,
+    RotateCw,
+    RotateCcw,
+    SoftDrop,
+    HardDrop,
+    Hold,
+    Pause,
+    Restart,
+    Quit,
+    Confirm,
+}
+
+pub fn command_for(ev: terminal.Event) -> Command {
+    let matched = match ev {
+        terminal.Event.Key { code, mods, kind, .. } => {
+            // Kitty's key-release reports must not fire a second command.
+            if kind == terminal.KEY_RELEASE {
+                Command.None
+            } else if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C' || code == 3) {
+                Command.Quit
+            } else if code == terminal.KEY_LEFT || ev.at_us_key('a') {
+                Command.Left
+            } else if code == terminal.KEY_RIGHT || ev.at_us_key('d') {
+                Command.Right
+            } else if code == terminal.KEY_UP || ev.at_us_key('w') || ev.at_us_key('x') || ev.types('x') || ev.types('X') {
+                Command.RotateCw
+            } else if code == terminal.KEY_DOWN || ev.at_us_key('s') {
+                Command.SoftDrop
+            } else if ev.at_us_key('z') || ev.types('z') || ev.types('Z') {
+                Command.RotateCcw
+            } else if ev.at_us_key('c') {
+                Command.Hold
+            } else if ev.at_us_key('p') || ev.types('p') || ev.types('P') || code == terminal.KEY_ESCAPE {
+                Command.Pause
+            } else if ev.at_us_key('r') || ev.types('r') || ev.types('R') {
+                Command.Restart
+            } else if ev.at_us_key('q') || ev.types('q') || ev.types('Q') {
+                Command.Quit
+            } else if ev.types(' ') || ev.at_us_key(' ') {
+                Command.HardDrop
+            } else if code == terminal.KEY_ENTER {
+                Command.Confirm
+            } else {
+                Command.None
+            }
+        },
+        _ => Command.None,
+    }
+    matched
+}
+
+/// Runs a gameplay command against the game. Returns true when the screen
+/// should repaint. Movement/rotation report whether the piece actually moved;
+/// soft drop, hard drop, and hold report true when they were accepted so the
+/// caller can restart the gravity timer.
+pub fn apply_play(mut game: Game, cmd: Command) -> bool {
+    if game.phase != Phase.Playing { return false }
+    match cmd {
+        Command.Left => move_left(mut game),
+        Command.Right => move_right(mut game),
+        Command.RotateCw => rotate_cw(mut game),
+        Command.RotateCcw => rotate_ccw(mut game),
+        Command.SoftDrop => {
+            let _ = soft_drop(mut game)
+            true
+        },
+        Command.HardDrop => {
+            hard_drop(mut game)
+            true
+        },
+        Command.Hold => if game.can_hold {
+            hold_piece(mut game)
+            true
+        } else {
+            false
+        },
+        _ => false,
+    }
+}

@@ -1,0 +1,17 @@
+// Shared best-score persistence for the terminal and graphical front ends.
+namespace tetris
+
+pub const BEST_FILE: str = "tetris-best.txt"
+
+/// Reads the saved best score from the working directory. A missing,
+/// unreadable, or malformed file simply means "no best yet".
+pub fn load_best() -> u64 needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(BEST_FILE) ?? ""
+    std.num.parse_u64(text.trim()) ?? 0
+}
+
+/// Best-effort save: a read-only directory must not block quitting.
+pub fn save_best(best: u64) needs { std.sys.Fs } {
+    if best == 0 { return }
+    let _ = std.sys.write_text(BEST_FILE, "${best}\n") ?? ()
+}

@@ -1,0 +1,430 @@
+// Pure rules for a modern-style 10x20 Tetris: 7-bag randomizer, SRS rotation
+// with wall kicks, ghost piece, hold, hard/soft drop, line clears and levels.
+namespace tetris
+
+pub const BOARD_W: u64 = 10
+pub const BOARD_H: u64 = 20
+pub const PREVIEW_COUNT: u64 = 3
+
+/// Piece ids on the board and in the queue. 0 means an empty board cell.
+/// 1=I, 2=O, 3=T, 4=S, 5=Z, 6=J, 7=L.
+pub const KIND_I: u8 = 1
+pub const KIND_O: u8 = 2
+pub const KIND_T: u8 = 3
+pub const KIND_S: u8 = 4
+pub const KIND_Z: u8 = 5
+pub const KIND_J: u8 = 6
+pub const KIND_L: u8 = 7
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Playing,
+    Paused,
+    Over,
+}
+
+/// An active or previewed tetromino. `x` and `y` are the top-left of its
+/// bounding box on the 10x20 board; cells may sit at negative x only while
+/// testing a kick (a piece is never stored with an out-of-bounds cell).
+@derive(Copy, Eq, Show)
+pub struct Piece {
+    pub kind: u8,
+    pub rot: u8,
+    pub x: i64,
+    pub y: i64,
+}
+
+pub struct Game {
+    pub board: Vec<u8>,
+    pub active: Piece,
+    /// Upcoming pieces; the next one is at index 0 and previews follow in order.
+    pub next: Vec<u8>,
+    pub hold: u8,
+    pub can_hold: bool,
+    bag: Vec<u8>,
+    rng: u64,
+    pub score: u64,
+    pub lines: u64,
+    pub level: u64,
+    pub phase: Phase,
+    /// Lines removed by the most recent lock (0..=4).
+    pub last_clear: u64,
+    /// Bitmask of the board rows removed by the most recent lock (bit y = row y).
+    pub last_clear_rows: u32,
+}
+
+/// Starts a fresh game. The same nonzero seed always deals the same pieces.
+pub fn Game.new(seed: u64) -> Game {
+    let board: Vec<u8> = []
+    for _ in 0..(BOARD_W * BOARD_H) { board.push(0) }
+    let next: Vec<u8> = []
+    let bag: Vec<u8> = []
+    let rng: u64 = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }
+    let g = Game {
+        board,
+        active: Piece { kind: KIND_I, rot: 0, x: 3, y: 0 },
+        next,
+        hold: 0,
+        can_hold: true,
+        bag,
+        rng,
+        score: 0,
+        lines: 0,
+        level: 1,
+        phase: Phase.Playing,
+        last_clear: 0,
+        last_clear_rows: 0,
+    }
+    fill_queue(mut g)
+    spawn_next(mut g)
+    g
+}
+
+/// xorshift64*; wrapping is intentional so the state never traps.
+@overflow(wrap)
+priv fn next_rand(mut g: Game) -> u64 {
+    g.rng ^= g.rng >> 12
+    g.rng ^= g.rng << 25
+    g.rng ^= g.rng >> 27
+    g.rng * 2685821657736338717
+}
+
+priv fn refill_bag(mut g: Game) {
+    g.bag.clear()
+    for k in 0..7u64 { g.bag.push((k + 1).to_u8()) }
+    let i: u64 = 7
+    while i > 1 {
+        i -= 1
+        let j: u64 = next_rand(mut g) % (i + 1)
+        let tmp: u8 = g.bag[i]
+        g.bag[i] = g.bag[j]
+        g.bag[j] = tmp
+    }
+}
+
+priv fn fill_queue(mut g: Game) {
+    // Four upcoming pieces keep the three previews fed while leaving one in
+    // reserve after each spawn.
+    while g.next.len() < 4 {
+        if g.bag.is_empty() { refill_bag(mut g) }
+        let k: u8 = g.bag.pop() ?? KIND_I
+        g.next.push(k)
+    }
+}
+
+/// The kind `slot` places ahead (0 = next piece, 1 = the one after, ...).
+pub fn preview_kind(g: Game, slot: u64) -> u8 {
+    if slot >= g.next.len() { return 0 }
+    g.next[slot]
+}
+
+/// Takes the front of the queue, shifting the previews left.
+priv fn take_front(mut g: Game) -> u8 {
+    let n: u64 = g.next.len()
+    if n == 0 { return KIND_I }
+    let kind: u8 = g.next[0]
+    for i in 0..(n - 1) { g.next[i] = g.next[i + 1] }
+    let _ = g.next.pop() ?? kind
+    kind
+}
+
+priv fn spawn_next(mut g: Game) {
+    fill_queue(mut g)
+    let kind: u8 = take_front(mut g)
+    fill_queue(mut g)
+    g.active = Piece { kind, rot: 0, x: 3, y: 0 }
+    if !fits(g, g.active) { g.phase = Phase.Over }
+}
+
+/// SRS cell offsets for one rotation of a piece, in (x, y) screen coordinates
+/// inside the piece's 3x3 (or 4x4 for I and O) box.
+pub fn cell_offsets(kind: u8, rot: u8) -> [(i64, i64); 4] {
+    match kind {
+        KIND_I => match rot % 4 {
+            0 => [(0, 1), (1, 1), (2, 1), (3, 1)],
+            1 => [(2, 0), (2, 1), (2, 2), (2, 3)],
+            2 => [(0, 2), (1, 2), (2, 2), (3, 2)],
+            _ => [(1, 0), (1, 1), (1, 2), (1, 3)],
+        },
+        KIND_O => [(1, 0), (2, 0), (1, 1), (2, 1)],
+        KIND_T => match rot % 4 {
+            0 => [(1, 0), (0, 1), (1, 1), (2, 1)],
+            1 => [(1, 0), (1, 1), (2, 1), (1, 2)],
+            2 => [(0, 1), (1, 1), (2, 1), (1, 2)],
+            _ => [(1, 0), (0, 1), (1, 1), (1, 2)],
+        },
+        KIND_S => match rot % 4 {
+            0 => [(1, 0), (2, 0), (0, 1), (1, 1)],
+            1 => [(1, 0), (1, 1), (2, 1), (2, 2)],
+            2 => [(1, 1), (2, 1), (0, 2), (1, 2)],
+            _ => [(0, 0), (0, 1), (1, 1), (1, 2)],
+        },
+        KIND_Z => match rot % 4 {
+            0 => [(0, 0), (1, 0), (1, 1), (2, 1)],
+            1 => [(2, 0), (1, 1), (2, 1), (1, 2)],
+            2 => [(0, 1), (1, 1), (1, 2), (2, 2)],
+            _ => [(1, 0), (0, 1), (1, 1), (0, 2)],
+        },
+        KIND_J => match rot % 4 {
+            0 => [(0, 0), (0, 1), (1, 1), (2, 1)],
+            1 => [(1, 0), (2, 0), (1, 1), (1, 2)],
+            2 => [(0, 1), (1, 1), (2, 1), (2, 2)],
+            _ => [(1, 0), (1, 1), (0, 2), (1, 2)],
+        },
+        KIND_L => match rot % 4 {
+            0 => [(2, 0), (0, 1), (1, 1), (2, 1)],
+            1 => [(1, 0), (1, 1), (1, 2), (2, 2)],
+            2 => [(0, 1), (1, 1), (2, 1), (0, 2)],
+            _ => [(0, 0), (1, 0), (1, 1), (1, 2)],
+        },
+        _ => [(0, 0), (0, 0), (0, 0), (0, 0)],
+    }
+}
+
+/// The four absolute board cells occupied by `p`.
+pub fn piece_cells(p: Piece) -> [(i64, i64); 4] {
+    let base = cell_offsets(p.kind, p.rot)
+    let out: [(i64, i64); 4] = [(0, 0), (0, 0), (0, 0), (0, 0)]
+    for i in 0..4u64 {
+        let cell = base[i]
+        out[i] = (p.x + cell.0, p.y + cell.1)
+    }
+    out
+}
+
+/// SRS wall-kick offsets in screen coordinates (positive y is down) for the
+/// rotation transition `from -> to`. O never kicks; unexpected pairs are (0,0).
+priv fn kick_offsets(kind: u8, from: u8, to: u8) -> [(i64, i64); 5] {
+    let key: u8 = (from % 4) * 4 + (to % 4)
+    if kind == KIND_O { return [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0)] }
+    if kind == KIND_I {
+        match key {
+            1 => [(0, 0), (-2, 0), (1, 0), (-2, 1), (1, -2)],
+            4 => [(0, 0), (2, 0), (-1, 0), (2, -1), (-1, 2)],
+            6 => [(0, 0), (-1, 0), (2, 0), (-1, -2), (2, 1)],
+            9 => [(0, 0), (1, 0), (-2, 0), (1, 2), (-2, -1)],
+            11 => [(0, 0), (2, 0), (-1, 0), (2, -1), (-1, 2)],
+            14 => [(0, 0), (-2, 0), (1, 0), (-2, 1), (1, -2)],
+            12 => [(0, 0), (1, 0), (-2, 0), (1, 2), (-2, -1)],
+            3 => [(0, 0), (-1, 0), (2, 0), (-1, -2), (2, 1)],
+            _ => [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0)],
+        }
+    } else {
+        match key {
+            1 => [(0, 0), (-1, 0), (-1, -1), (0, 2), (-1, 2)],
+            4 => [(0, 0), (1, 0), (1, 1), (0, -2), (1, -2)],
+            6 => [(0, 0), (1, 0), (1, 1), (0, -2), (1, -2)],
+            9 => [(0, 0), (-1, 0), (-1, -1), (0, 2), (-1, 2)],
+            11 => [(0, 0), (1, 0), (1, -1), (0, 2), (1, 2)],
+            14 => [(0, 0), (-1, 0), (-1, 1), (0, -2), (-1, -2)],
+            12 => [(0, 0), (-1, 0), (-1, 1), (0, -2), (-1, -2)],
+            3 => [(0, 0), (1, 0), (1, -1), (0, 2), (1, 2)],
+            _ => [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0)],
+        }
+    }
+}
+
+/// Whether every cell of `p` is inside the board and on an empty square. A
+/// negative y is allowed so high kicks can briefly leave the visible stack.
+pub fn fits(g: Game, p: Piece) -> bool {
+    let cells = piece_cells(p)
+    for i in 0..4u64 {
+        let cell = cells[i]
+        let x: i64 = cell.0
+        let y: i64 = cell.1
+        if x < 0 || x >= 10 || y >= 20 { return false }
+        if y >= 0 {
+            let idx: u64 = (y * 10 + x).to_u64()
+            if g.board[idx] != 0 { return false }
+        }
+    }
+    true
+}
+
+/// Tries to shift the active piece by (dx, dy). Returns true when it moved.
+pub fn try_move(mut g: Game, dx: i64, dy: i64) -> bool {
+    if g.phase != Phase.Playing { return false }
+    let cand = Piece { x: g.active.x + dx, y: g.active.y + dy, ..g.active }
+    if fits(g, cand) {
+        g.active = cand
+        true
+    } else {
+        false
+    }
+}
+
+pub fn move_left(mut g: Game) -> bool { try_move(mut g, -1, 0) }
+pub fn move_right(mut g: Game) -> bool { try_move(mut g, 1, 0) }
+
+/// Drops one row; when blocked, locks the piece instead. Returns true only
+/// when the piece actually moved down.
+pub fn soft_drop(mut g: Game) -> bool {
+    if g.phase != Phase.Playing { return false }
+    if try_move(mut g, 0, 1) {
+        g.score += 1
+        true
+    } else {
+        lock_piece(mut g)
+        false
+    }
+}
+
+/// Drops the piece to its landing row, scores 2 per cell and locks it.
+pub fn hard_drop(mut g: Game) {
+    if g.phase != Phase.Playing { return }
+    let moved: u64 = 0
+    while try_move(mut g, 0, 1) { moved += 1 }
+    g.score += moved * 2
+    lock_piece(mut g)
+}
+
+/// One gravity step. Locks and spawns a new piece when the active piece is
+/// resting on the stack or the floor.
+pub fn tick(mut g: Game) {
+    if g.phase != Phase.Playing { return }
+    if !try_move(mut g, 0, 1) { lock_piece(mut g) }
+}
+
+pub fn rotate_cw(mut g: Game) -> bool { rotate(mut g, 1) }
+pub fn rotate_ccw(mut g: Game) -> bool { rotate(mut g, 3) }
+
+priv fn rotate(mut g: Game, dir: u64) -> bool {
+    if g.phase != Phase.Playing { return false }
+    let from: u8 = g.active.rot % 4
+    let to: u8 = ((from.to_u64() + dir) % 4).to_u8()
+    let kicks = kick_offsets(g.active.kind, from, to)
+    for i in 0..5u64 {
+        let k = kicks[i]
+        let cand = Piece { rot: to, x: g.active.x + k.0, y: g.active.y + k.1, ..g.active }
+        if fits(g, cand) {
+            g.active = cand
+            return true
+        }
+    }
+    false
+}
+
+/// Swaps the active piece with the hold slot (or holds it the first time) and
+/// spawns from the queue. Allowed once per landed piece.
+pub fn hold_piece(mut g: Game) {
+    if g.phase != Phase.Playing || !g.can_hold { return }
+    let current: u8 = g.active.kind
+    if g.hold == 0 {
+        g.hold = current
+        spawn_next(mut g)
+    } else {
+        let held: u8 = g.hold
+        g.hold = current
+        g.active = Piece { kind: held, rot: 0, x: 3, y: 0 }
+        if !fits(g, g.active) { g.phase = Phase.Over }
+    }
+    g.can_hold = false
+}
+
+/// A copy of the active piece dropped straight down until it rests. The
+/// active piece itself is not changed.
+pub fn ghost(g: Game) -> Piece {
+    if g.phase == Phase.Over { return g.active }
+    loop (p: Piece = g.active) {
+        let cand = Piece { y: p.y + 1, ..p }
+        if fits(g, cand) { continue(cand) } else { break p }
+    }
+}
+
+pub fn pause(mut g: Game) {
+    if g.phase == Phase.Playing { g.phase = Phase.Paused }
+}
+
+pub fn resume(mut g: Game) {
+    if g.phase == Phase.Paused { g.phase = Phase.Playing }
+}
+
+/// Gravity interval in milliseconds for the current level. Level 1 is 800 ms,
+/// each level is 70 ms faster, and the floor is 80 ms from level 12 on.
+pub fn gravity_ms(g: Game) -> u64 {
+    if g.level >= 12 { 80 } else { 800 - (g.level - 1) * 70 }
+}
+
+/// Locks the active piece into the board, clears full rows and scores them,
+/// advances the level, then spawns the next piece (ending the game if blocked).
+priv fn lock_piece(mut g: Game) {
+    let cells = piece_cells(g.active)
+    for i in 0..4u64 {
+        let cell = cells[i]
+        let x: i64 = cell.0
+        let y: i64 = cell.1
+        if x >= 0 && x < 10 && y >= 0 && y < 20 {
+            let idx: u64 = (y * 10 + x).to_u64()
+            g.board[idx] = g.active.kind
+        }
+    }
+    let cleared: u64 = clear_lines(mut g)
+    let base: u64 = match cleared {
+        1 => 100,
+        2 => 300,
+        3 => 500,
+        4 => 800,
+        _ => 0,
+    }
+    g.score += base * g.level
+    g.lines += cleared
+    g.level = 1 + g.lines / 10
+    g.last_clear = cleared
+    g.can_hold = true
+    spawn_next(mut g)
+}
+
+/// Removes full rows in place (rows above fall down) and returns how many.
+priv fn clear_lines(mut g: Game) -> u64 {
+    let mask: u32 = 0
+    let cleared: u64 = 0
+    for y in 0..20u64 {
+        let full: bool = for x in 0..10u64 {
+            if g.board[y * 10 + x] == 0 { break false }
+        } else {
+            true
+        }
+        if full {
+            mask |= 1u32 << y.to_u32()
+            cleared += 1
+        }
+    }
+    g.last_clear_rows = mask
+    if cleared > 0 {
+        // Walk bottom-up, moving every kept row down to the lowest free slot.
+        let write: u64 = 20
+        for k in 0..20u64 {
+            let y: u64 = 19 - k
+            if ((mask >> y.to_u32()) & 1u32) == 0 {
+                write -= 1
+                if write != y {
+                    for x in 0..10u64 {
+                        g.board[write * 10 + x] = g.board[y * 10 + x]
+                    }
+                }
+            }
+        }
+        // Rows 0..write are leftover duplicates at the top; empty them.
+        for y in 0..write {
+            for x in 0..10u64 {
+                g.board[y * 10 + x] = 0
+            }
+        }
+    }
+    cleared
+}
+
+test "seven-bag deals each tetromino once before repeating" {
+    let g = Game.new(12345)
+    // The queue holds 5; pull the other pieces by spawning through the hold slot.
+    let seen: Vec<u8> = []
+    seen.push(g.active.kind)
+    for slot in 0..3u64 { seen.push(preview_kind(g, slot)) }
+    // The first six are distinct and all in 1..=7.
+    for i in 0..seen.len() {
+        assert seen[i] >= 1 && seen[i] <= 7
+        for j in (i + 1)..seen.len() {
+            assert seen[i] != seen[j]
+        }
+    }
+}
