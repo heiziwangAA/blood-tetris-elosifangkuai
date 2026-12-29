@@ -33,6 +33,7 @@ pub struct State {
     pub ticking: bool,
     pub last_tick_ns: u64,
     pub soft: tetris.SoftHold,
+    pub shift: tetris.ShiftHold,
     pub fx_at_ns: u64,
     pub fx_gain: u64,
     pub levelup_at_ns: u64,
@@ -52,6 +53,7 @@ pub fn new_state(move game: tetris.Game, best: u64) -> State {
         ticking: false,
         last_tick_ns: 0,
         soft: tetris.SoftHold.new(),
+        shift: tetris.ShiftHold.new(),
         fx_at_ns: 0,
         fx_gain: 0,
         levelup_at_ns: 0,
@@ -86,6 +88,7 @@ priv fn begin_round(mut s: State, now: u64) {
     s.new_record = false
     s.last_tick_ns = now
     tetris.release(mut s.soft)
+    tetris.shift_clear(mut s.shift)
     s.fx_at_ns = 0
     s.fx_gain = 0
     s.levelup_at_ns = 0
@@ -101,6 +104,7 @@ priv fn restart_round(mut s: State, now: u64) {
     s.new_record = false
     s.last_tick_ns = now
     tetris.release(mut s.soft)
+    tetris.shift_clear(mut s.shift)
     s.fx_at_ns = 0
     s.fx_gain = 0
     s.levelup_at_ns = 0
@@ -146,6 +150,8 @@ pub fn update(mut s: State, msg: Msg, now: u64) {
                 let lb: u64 = s.game.lines
                 let vb: u64 = s.game.level
                 tetris.set_soft_drop(mut s.game, tetris.held(s.soft, now))
+                let auto_dir: i64 = tetris.shift_poll(mut s.shift, now)
+                if auto_dir != 0 { let _ = tetris.try_move(mut s.game, auto_dir, 0) }
                 let dt_ms: u64 = if now > s.last_tick_ns { (now - s.last_tick_ns) / 1_000_000 } else { 0 }
                 if dt_ms > MAX_DT_MS {
                     tetris.advance(mut s.game, MAX_DT_MS)
@@ -174,6 +180,8 @@ pub fn update(mut s: State, msg: Msg, now: u64) {
             if !s.started { return }
             if s.game.phase == tetris.Phase.Playing {
                 tetris.pause(mut s.game)
+                tetris.release(mut s.soft)
+                tetris.shift_clear(mut s.shift)
                 flush_save(mut s, now)
             } else if s.game.phase == tetris.Phase.Paused {
                 tetris.resume(mut s.game)
@@ -203,7 +211,12 @@ pub fn update(mut s: State, msg: Msg, now: u64) {
             }
             // Soft drop: first press drops one row; repeats only keep the
             // held acceleration alive (see tetris.SoftHold).
-            let fire: bool = if msg == Msg.SoftDrop { tetris.press(mut s.soft, now) } else { true }
+            let fire: bool = match msg {
+                Msg.SoftDrop => tetris.press(mut s.soft, now),
+                Msg.Left => tetris.shift_press(mut s.shift, -1, now),
+                Msg.Right => tetris.shift_press(mut s.shift, 1, now),
+                _ => true,
+            }
             if fire && tetris.apply_play(mut s.game, cmd) {
                 after_play(mut s, now, sb, lb, vb)
             }

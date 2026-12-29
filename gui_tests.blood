@@ -247,3 +247,21 @@ test "a soft-drop tap drops exactly one row; repeats engage held acceleration" {
     update(mut s, Msg.Tick, t + 540_000_000)
     assert s.game.active.y == 2 && s.game.score == 2
 }
+
+test "holding left auto-shifts after the first repeat; a tap moves one cell" {
+    let t: u64 = 12_000_000_000
+    let s = started(23, 0, t)
+    s.game.active = tetris.Piece { kind: tetris.KIND_T, rot: 0, x: 5, y: 5 }
+    update(mut s, Msg.Left, t)
+    assert s.game.active.x == 4
+    update(mut s, Msg.Tick, t + 250_000_000)
+    assert s.game.active.x == 4
+    // Repeat engages auto-shift; ARR steps follow on ticks.
+    update(mut s, Msg.Left, t + 400_000_000)
+    assert s.game.active.x == 4
+    update(mut s, Msg.Tick, t + 430_000_000)
+    assert s.game.active.x == 3
+    update(mut s, Msg.Left, t + 440_000_000)
+    update(mut s, Msg.Tick, t + 460_000_000)
+    assert s.game.active.x == 2
+}

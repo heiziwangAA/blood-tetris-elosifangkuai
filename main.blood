@@ -48,6 +48,7 @@ pub fn main() -> u8 {
         if cols.to_u64() < MIN_COLS || rows.to_u64() < MIN_ROWS { pause(mut game) }
         let last_now: u64 = start_now
         let soft = SoftHold.new()
+        let shift = ShiftHold.new()
         let buf: [u8; 4096] = [0; 4096]
         let rev: u64 = 1
         let dirty: bool = true
@@ -60,6 +61,8 @@ pub fn main() -> u8 {
             let frame_now: u64 = host.now()
             if game.phase == Phase.Playing && frame_now > last_now {
                 set_soft_drop(mut game, held(soft, frame_now))
+                let auto_dir: i64 = shift_poll(mut shift, frame_now)
+                if auto_dir != 0 { let _ = try_move(mut game, auto_dir, 0) }
                 let dt_ms: u64 = (frame_now - last_now) / 1_000_000
                 if dt_ms > MAX_DT_MS {
                     advance(mut game, MAX_DT_MS)
@@ -116,17 +119,22 @@ pub fn main() -> u8 {
                     },
                     terminal.Event.Key { .. } => {
                         if is_soft_release(ev) { release(mut soft) }
+                        let rel_dir: i64 = shift_release_dir(ev)
+                        if rel_dir != 0 { shift_release(mut shift, rel_dir) }
                         let cmd = command_for(ev)
                         match cmd {
                             Command.Quit => { running = false },
                             Command.Restart => {
                                 game = new_game(ev_now)
                                 release(mut soft)
+                                shift_clear(mut shift)
                                 last_now = ev_now
                             },
                             Command.Pause => {
                                 if game.phase == Phase.Playing {
                                     pause(mut game)
+                                    release(mut soft)
+                                    shift_clear(mut shift)
                                 } else if game.phase == Phase.Paused {
                                     resume(mut game)
                                 }
@@ -137,11 +145,17 @@ pub fn main() -> u8 {
                                 } else if game.phase == Phase.Over {
                                     game = new_game(ev_now)
                                     release(mut soft)
+                                    shift_clear(mut shift)
                                     last_now = ev_now
                                 }
                             },
                             _ => {
-                                if cmd == Command.SoftDrop {
+                                if (cmd == Command.Left || cmd == Command.Right) && game.phase == Phase.Playing {
+                                    let dir: i64 = if cmd == Command.Left { -1 } else { 1 }
+                                    if shift_press(mut shift, dir, ev_now) {
+                                        let _ = apply_play(mut game, cmd)
+                                    }
+                                } else if cmd == Command.SoftDrop {
                                     // First press: one row. Repeats only keep
                                     // the held acceleration alive.
                                     if press(mut soft, ev_now) {

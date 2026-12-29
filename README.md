@@ -45,7 +45,7 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 
 | 按键 | 动作 |
 |---|---|
-| `←` / `→`，`A` / `D` | 左右移动 |
+| `←` / `→`，`A` / `D` | 左右移动（按住自动横移，ARR 30 ms） |
 | `↑` / `W` / `X` | 顺时针旋转 |
 | `Z` | 逆时针旋转 |
 | `↓` / `S` | 按住软降（20 倍重力，每格 +1 分） |
@@ -104,7 +104,7 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 
 ```powershell
 $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
-& $blood test      # 60 tests passed
+& $blood test      # 64 tests passed
 & $blood check     # ok: check
 & $blood lint      # 退出码 0；本项目文件无告警，仅透传外部依赖的 advice
 & $blood build tetris.gui.main -o tetris.exe
@@ -122,3 +122,5 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 - 用临时演示入口把 `fx_at_ns` / `levelup_at_ns` 调到录制时刻，确认「本次 +1320」「升级！等级 2」浮层、消行横带与粒子的位置和颜色；演示文件已删除，不留在仓库里。
 
 **终端版实测**：Windows Terminal 中 `readcon` 逐格读取控制台缓冲区 + 真实控制台按键注入，确认 64×24 布局、中文宽字符对齐、空格硬降、`C` 暂存、`P` 暂停冻结与恢复、堆顶「游戏结束」、`Q` 退出与最高分写入。
+
+> 注：图形版与普通终端没有可靠的按键松开事件，按住状态靠系统按键连发推断；同时按住两个方向/软降键时，系统通常只连发最后按下的键，先按的那个会自动横移/软降会暂停。
