@@ -220,7 +220,8 @@ test "a four-line Tetris scores 800 times level and levels up every ten lines" {
     hard_drop(mut g)
     assert g.last_clear == 4
     assert g.last_clear_rows == (0xFu32 << 16u32)
-    assert g.score == 16 * 2 + 800
+    // The Tetris also empties the board: perfect-clear bonus applies.
+    assert g.score == 16 * 2 + 800 + 2000 && g.last_perfect_clear && g.b2b_active
     assert g.lines == 10 && g.level == 2
     assert board_sum(g) == 0
     assert gravity_ms(g) == 730
@@ -543,4 +544,141 @@ test "advance carries leftover time across a lock to the next piece" {
     pause(mut g)
     advance(mut g, 5000)
     assert g.active.y == 1 && board_sum(g) == 4
+}
+
+priv fn setup_tspin_double(mut g: Game) {
+    for i in 0..g.board.len() { g.board[i] = 0 }
+    fill_row(mut g, 18, 0, 3, KIND_Z)
+    fill_row(mut g, 18, 6, 10, KIND_Z)
+    fill_row(mut g, 19, 0, 4, KIND_Z)
+    fill_row(mut g, 19, 5, 10, KIND_Z)
+    g.board[17 * BOARD_W + 3] = KIND_Z
+    // T pointing right in the slot; rotating down completes the double.
+    g.active = Piece { kind: KIND_T, rot: 1, x: 3, y: 17 }
+}
+
+test "t-spin double scores 1200 and arms back-to-back" {
+    let g = Game.new(101)
+    setup_tspin_double(mut g)
+    assert rotate_cw(mut g)
+    assert g.active.rot == 2
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.last_tspin == 2 && g.last_clear == 2
+    assert g.score == 1200 && g.b2b_active && !g.last_b2b
+    assert g.combo == 0
+}
+
+test "back-to-back t-spin pays 1.5x and a plain clear breaks the chain" {
+    let g = Game.new(102)
+    setup_tspin_double(mut g)
+    assert rotate_cw(mut g)
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.score == 1200
+    setup_tspin_double(mut g)
+    assert rotate_cw(mut g)
+    advance(mut g, LOCK_DELAY_MS)
+    // 1200 * 1.5 = 1800, plus 50 combo for the second consecutive clear.
+    assert g.last_b2b && g.combo == 1
+    assert g.score == 1200 + 1800 + 50
+    // Plain single: 100 + 100 combo (third consecutive), chain breaks.
+    for i in 0..g.board.len() { g.board[i] = 0 }
+    fill_row(mut g, 19, 0, 9, KIND_Z)
+    g.active = Piece { kind: KIND_I, rot: 1, x: 7, y: 16 }
+    hard_drop(mut g)
+    assert g.last_tspin == 0 && !g.b2b_active && g.combo == 2
+    assert g.score == 1200 + 1800 + 50 + 100 + 100
+    // A no-line lock resets the combo.
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
+    hard_drop(mut g)
+    assert g.combo == -1
+}
+
+test "t-spin mini scores 100 and needs a rotation as the last move" {
+    let g = Game.new(103)
+    g.board[17 * BOARD_W + 0] = KIND_Z
+    g.board[19 * BOARD_W + 0] = KIND_Z
+    g.board[19 * BOARD_W + 2] = KIND_Z
+    g.active = Piece { kind: KIND_T, rot: 0, x: 0, y: 17 }
+    assert rotate_cw(mut g)
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.last_tspin == 1 && g.last_clear == 0 && g.score == 100
+
+    // Same slot reached by sliding (no rotation) is not a T-spin.
+    let h = Game.new(104)
+    h.board[17 * BOARD_W + 0] = KIND_Z
+    h.board[19 * BOARD_W + 0] = KIND_Z
+    h.board[19 * BOARD_W + 2] = KIND_Z
+    h.active = Piece { kind: KIND_T, rot: 1, x: 1, y: 17 }
+    assert move_left(mut h)
+    advance(mut h, LOCK_DELAY_MS)
+    assert h.last_tspin == 0 && h.score == 0
+}
+
+test "perfect clear single adds 800" {
+    let g = Game.new(105)
+    fill_row(mut g, 19, 0, 9, KIND_Z)
+    // Only the bottom cell of the vertical I survives the clear, so use a
+    // horizontal I completing the last row of an otherwise empty board.
+    for i in 0..g.board.len() { g.board[i] = 0 }
+    fill_row(mut g, 19, 0, 6, KIND_Z)
+    g.active = Piece { kind: KIND_I, rot: 0, x: 6, y: 18 }
+    hard_drop(mut g)
+    assert g.last_clear == 1 && g.last_perfect_clear
+    assert board_sum(g) == 0
+    assert g.score == 100 + 800
+}
+
+test "falling after a rotation cancels t-spin; zero-row hard drop keeps it" {
+    // Rotate into the mini slot one row above it, then soft-drop in: no T-spin.
+    let g = Game.new(106)
+    g.board[17 * BOARD_W + 0] = KIND_Z
+    g.board[19 * BOARD_W + 0] = KIND_Z
+    g.board[19 * BOARD_W + 2] = KIND_Z
+    g.active = Piece { kind: KIND_T, rot: 0, x: 0, y: 16 }
+    assert rotate_cw(mut g)
+    assert soft_drop(mut g)
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.last_tspin == 0
+
+    // Rotate in place on the ground and hard-drop zero rows: T-spin stands.
+    let h = Game.new(107)
+    h.board[17 * BOARD_W + 0] = KIND_Z
+    h.board[19 * BOARD_W + 0] = KIND_Z
+    h.board[19 * BOARD_W + 2] = KIND_Z
+    h.active = Piece { kind: KIND_T, rot: 0, x: 0, y: 17 }
+    assert rotate_cw(mut h)
+    hard_drop(mut h)
+    assert h.last_tspin == 1 && h.score == 100
+}
+
+test "downward fifth kick upgrades a mini-looking t-spin to full" {
+    let g = Game.new(108)
+    // Blockers force the 0->1 rotation through kicks 1-4 to the fifth
+    // test (-1, +2); the landing slot has only one front corner filled.
+    g.board[17 * BOARD_W + 4] = KIND_Z
+    g.board[15 * BOARD_W + 3] = KIND_Z
+    g.board[17 * BOARD_W + 2] = KIND_Z
+    g.board[19 * BOARD_W + 2] = KIND_Z
+    g.active = Piece { kind: KIND_T, rot: 0, x: 3, y: 15 }
+    assert rotate_cw(mut g)
+    assert g.active.rot == 1 && g.active.x == 2 && g.active.y == 17
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.last_tspin == 2 && g.score == 400
+}
+
+test "combo bonus scales with level" {
+    let g = Game.new(109)
+    g.lines = 20
+    g.level = 3
+    for round in 0..2u64 {
+        for i in 0..g.board.len() { g.board[i] = 0 }
+        fill_row(mut g, 19, 0, 9, KIND_Z)
+        g.board[18 * BOARD_W + 0] = KIND_Z
+        g.active = Piece { kind: KIND_I, rot: 1, x: 7, y: 16 }
+        hard_drop(mut g)
+        assert g.last_clear == 1
+    }
+    // Two singles at level 3: 300 + (300 + 50 combo x level 3).
+    assert g.combo == 1
+    assert g.score == 300 + 300 + 150
 }

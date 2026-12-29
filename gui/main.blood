@@ -36,6 +36,8 @@ pub struct State {
     pub shift: tetris.ShiftHold,
     pub fx_at_ns: u64,
     pub fx_gain: u64,
+    pub fx_label: str,
+    fx_lock_count: u64,
     pub levelup_at_ns: u64,
     pub levelup_level: u64,
     pub new_record: bool,
@@ -56,6 +58,8 @@ pub fn new_state(move game: tetris.Game, best: u64) -> State {
         shift: tetris.ShiftHold.new(),
         fx_at_ns: 0,
         fx_gain: 0,
+        fx_label: "",
+        fx_lock_count: 0,
         levelup_at_ns: 0,
         levelup_level: 0,
         new_record: false,
@@ -91,6 +95,8 @@ priv fn begin_round(mut s: State, now: u64) {
     tetris.shift_clear(mut s.shift)
     s.fx_at_ns = 0
     s.fx_gain = 0
+    s.fx_label = ""
+    s.fx_lock_count = 0
     s.levelup_at_ns = 0
     s.levelup_level = 0
 }
@@ -107,14 +113,30 @@ priv fn restart_round(mut s: State, now: u64) {
     tetris.shift_clear(mut s.shift)
     s.fx_at_ns = 0
     s.fx_gain = 0
+    s.fx_label = ""
+    s.fx_lock_count = 0
     s.levelup_at_ns = 0
     s.levelup_level = 0
 }
 
 priv fn after_play(mut s: State, now: u64, score_before: u64, lines_before: u64, level_before: u64) {
-    if s.game.lines > lines_before {
-        s.fx_at_ns = now
-        s.fx_gain = if s.game.score >= score_before { s.game.score - score_before } else { 0 }
+    if s.game.lock_count != s.fx_lock_count {
+        s.fx_lock_count = s.game.lock_count
+        if (s.game.lines > lines_before || s.game.last_tspin > 0) && s.game.score > score_before {
+            s.fx_at_ns = now
+            s.fx_gain = s.game.score - score_before
+            s.fx_label = if s.game.last_perfect_clear {
+                "全清！"
+            } else if s.game.last_tspin == 2 {
+                "T-SPIN "
+            } else if s.game.last_tspin == 1 {
+                "T-SPIN MINI "
+            } else if s.game.last_b2b {
+                "B2B "
+            } else {
+                ""
+            }
+        }
     }
     if s.game.level > level_before {
         s.levelup_at_ns = now
@@ -689,7 +711,7 @@ priv fn draw_popups(s: State, mut v: ui.View<Msg>, now: u64) {
         v.col("clear_layer", ui.Box { w: .Fixed { pt: BOARD_W }, h: .Fixed { pt: BOARD_H }, align: .Center, justify: .Start }) { mut v =>
             v.spacer("clear_top", .Fixed { pt: 1.0 }, .Fixed { pt: 14.0 })
             v.row("clear_pill", ui.Box { w: .Hug, h: .Hug, style: pill, align: .Center }) { mut v =>
-                v.text("clear_text", "本次 +${s.fx_gain}", txt)
+                v.text("clear_text", "${s.fx_label}本次 +${s.fx_gain}", txt)
             }
         }
     }

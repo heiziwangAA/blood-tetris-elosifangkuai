@@ -211,12 +211,22 @@ priv fn draw_panel(mut grid: terminal.Grid, game: Game, high: u64) {
     } else if game.phase == Phase.Over {
         let _ = terminal.put_str(mut grid, PANEL_X, 22, "游戏结束  回车/R 重开", bold(danger_ink()))
     } else {
-        match game.last_clear {
-            1 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "消 1 行", bold(value_ink())) },
-            2 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "消 2 行", bold(accent_ink())) },
-            3 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "消 3 行", bold(good_ink())) },
-            4 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "四行消除！", bold(gold_ink())) },
-            _ => (),
+        if game.last_perfect_clear {
+            let _ = terminal.put_str(mut grid, PANEL_X, 22, "全清！PERFECT CLEAR", bold(gold_ink()))
+        } else if game.last_tspin == 2 {
+            let _ = terminal.put_str(mut grid, PANEL_X, 22, "T-SPIN！", bold(gold_ink()))
+        } else if game.last_tspin == 1 {
+            let _ = terminal.put_str(mut grid, PANEL_X, 22, "T-SPIN MINI", bold(accent_ink()))
+        } else if game.last_b2b {
+            let _ = terminal.put_str(mut grid, PANEL_X, 22, "BACK-TO-BACK！", bold(gold_ink()))
+        } else {
+            match game.last_clear {
+                1 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "消 1 行", bold(value_ink())) },
+                2 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "消 2 行", bold(accent_ink())) },
+                3 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "消 3 行", bold(good_ink())) },
+                4 => { let _ = terminal.put_str(mut grid, PANEL_X, 22, "四行消除！", bold(gold_ink())) },
+                _ => (),
+            }
         }
     }
 }

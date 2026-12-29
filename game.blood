@@ -57,6 +57,18 @@ pub struct Game {
     pub last_clear: u64,
     /// Bitmask of the board rows removed by the most recent lock (bit y = row y).
     pub last_clear_rows: u32,
+    /// T-spin kind of the most recent lock: 0 none, 1 mini, 2 full.
+    pub last_tspin: u8,
+    /// Whether the most recent lock earned the Back-to-Back bonus.
+    pub last_b2b: bool,
+    /// Whether the most recent lock emptied the board (perfect clear).
+    pub last_perfect_clear: bool,
+    /// Back-to-Back chain is armed (last clear was Tetris or T-spin).
+    pub b2b_active: bool,
+    /// Consecutive line-clearing locks minus one; -1 when no chain.
+    pub combo: i64,
+    /// Total pieces locked this game (front ends watch it for effects).
+    pub lock_count: u64,
     /// Milliseconds until a grounded piece locks. While airborne after a
     /// kick/slide off a ledge it keeps its remaining value (anti-stall).
     pub lock_timer_ms: u64,
@@ -66,6 +78,8 @@ pub struct Game {
     pub soft_held: bool,
     fall_acc_ms: u64,
     lowest_y: i64,
+    last_rotate: bool,
+    last_kick_down_fifth: bool,
 }
 
 /// Starts a fresh game. The same nonzero seed always deals the same pieces.
@@ -89,11 +103,19 @@ pub fn Game.new(seed: u64) -> Game {
         phase: Phase.Playing,
         last_clear: 0,
         last_clear_rows: 0,
+        last_tspin: 0,
+        last_b2b: false,
+        last_perfect_clear: false,
+        b2b_active: false,
+        combo: -1,
+        lock_count: 0,
         lock_timer_ms: LOCK_DELAY_MS,
         lock_resets: 0,
         soft_held: false,
         fall_acc_ms: 0,
         lowest_y: 0,
+        last_rotate: false,
+        last_kick_down_fifth: false,
     }
     fill_queue(mut g)
     spawn_next(mut g)
@@ -165,6 +187,8 @@ priv fn reset_piece_timing(mut g: Game) {
     g.lock_resets = 0
     g.fall_acc_ms = 0
     g.lowest_y = g.active.y
+    g.last_rotate = false
+    g.last_kick_down_fifth = false
 }
 
 /// True when the active piece cannot move one row further down.
@@ -300,7 +324,16 @@ pub fn try_move(mut g: Game, dx: i64, dy: i64) -> bool {
     let cand = Piece { x: g.active.x + dx, y: g.active.y + dy, ..g.active }
     if fits(g, cand) {
         g.active = cand
-        if dy == 0 { note_successful_shift(mut g, was_grounded) }
+        if dy == 0 {
+            g.last_rotate = false
+            g.last_kick_down_fifth = false
+            note_successful_shift(mut g, was_grounded)
+        } else if dy > 0 {
+            // Falling after a rotation cancels T-spin eligibility; a
+            // zero-row hard drop never reaches here and keeps it.
+            g.last_rotate = false
+            g.last_kick_down_fifth = false
+        }
         true
     } else {
         false
@@ -430,7 +463,12 @@ priv fn rotate(mut g: Game, dir: u64) -> bool {
         if fits(g, cand) {
             g.active = cand
             // O rotates in place; a no-op rotation must not spend lock resets.
-            if g.active.kind != KIND_O { note_successful_shift(mut g, was_grounded) }
+            if g.active.kind != KIND_O {
+                g.last_rotate = true
+                // Guideline: a downward fifth kick upgrades Mini to Full.
+                g.last_kick_down_fifth = i == 4 && k.1 == 2
+                note_successful_shift(mut g, was_grounded)
+            }
             return true
         }
     }
@@ -481,7 +519,47 @@ pub fn gravity_ms(g: Game) -> u64 {
 
 /// Locks the active piece into the board, clears full rows and scores them,
 /// advances the level, then spawns the next piece (ending the game if blocked).
+/// T-spin kind for the active piece about to lock: 0 none, 1 mini, 2 full.
+/// Guideline 3-corner rule: the last successful movement was a rotation and
+/// at least three of the four diagonal corners around the T centre are
+/// filled (walls and floor count). Mini when the two front corners (the
+/// side the T points to) are not both filled.
+priv fn tspin_kind(g: Game) -> u8 {
+    if g.active.kind != KIND_T || !g.last_rotate { return 0 }
+    let cx: i64 = g.active.x + 1
+    let cy: i64 = g.active.y + 1
+    let filled: u64 = 0
+    let corners: [(i64, i64); 4] = [(cx - 1, cy - 1), (cx + 1, cy - 1), (cx - 1, cy + 1), (cx + 1, cy + 1)]
+    for i in 0..4u64 {
+        let c = corners[i]
+        if c.0 < 0 || c.0 >= 10 || c.1 >= 20 {
+            filled += 1
+        } else if c.1 >= 0 && g.board[(c.1 * 10 + c.0).to_u64()] != 0 {
+            filled += 1
+        }
+    }
+    if filled < 3 { return 0 }
+    // Front corner indices per rotation: 0 up, 1 right, 2 down, 3 left.
+    let front: (u64, u64) = match g.active.rot % 4 {
+        0 => (0, 1),
+        1 => (1, 3),
+        2 => (2, 3),
+        _ => (0, 2),
+    }
+    let front_filled: u64 = 0
+    for idx in [front.0, front.1] {
+        let c = corners[idx]
+        if c.0 < 0 || c.0 >= 10 || c.1 >= 20 {
+            front_filled += 1
+        } else if c.1 >= 0 && g.board[(c.1 * 10 + c.0).to_u64()] != 0 {
+            front_filled += 1
+        }
+    }
+    if front_filled == 2 || g.last_kick_down_fifth { 2 } else { 1 }
+}
+
 priv fn lock_piece(mut g: Game) {
+    let tspin: u8 = tspin_kind(g)
     let cells = piece_cells(g.active)
     for i in 0..4u64 {
         let cell = cells[i]
@@ -493,19 +571,59 @@ priv fn lock_piece(mut g: Game) {
         }
     }
     let cleared: u64 = clear_lines(mut g)
-    let base: u64 = match cleared {
-        1 => 100,
-        2 => 300,
-        3 => 500,
-        4 => 800,
-        _ => 0,
+    let base: u64 = if tspin == 2 {
+        match cleared { 1 => 800, 2 => 1200, 3 => 1600, _ => 400 }
+    } else if tspin == 1 {
+        // Mini triple is unreachable (3 cleared rows fill all corners).
+        match cleared { 1 => 200, 2 => 400, _ => 100 }
+    } else {
+        match cleared { 1 => 100, 2 => 300, 3 => 500, 4 => 800, _ => 0 }
     }
-    g.score += base * g.level
+    // Back-to-Back: Tetris and T-spin line clears chain for 1.5x; a plain
+    // clear breaks the chain; a no-line lock leaves it untouched.
+    let difficult: bool = cleared == 4 || (tspin > 0 && cleared > 0)
+    let b2b_bonus: bool = difficult && g.b2b_active
+    let points: u64 = if b2b_bonus { base * 3 / 2 } else { base }
+    g.score += points * g.level
+    if difficult {
+        g.b2b_active = true
+    } else if cleared > 0 {
+        g.b2b_active = false
+    }
+    // Combo: consecutive clearing locks add 50 per chain step.
+    if cleared > 0 {
+        g.combo += 1
+        if g.combo > 0 { g.score += (50 * g.combo).to_u64() * g.level }
+    } else {
+        g.combo = -1
+    }
+    // Perfect clear: the lock emptied the whole board.
+    let perfect: bool = cleared > 0 && board_is_empty(g)
+    if perfect {
+        let pc_base: u64 = match cleared {
+            1 => 800,
+            2 => 1200,
+            3 => 1800,
+            _ => if b2b_bonus { 3200 } else { 2000 },
+        }
+        g.score += pc_base * g.level
+    }
     g.lines += cleared
     g.level = 1 + g.lines / 10
     g.last_clear = cleared
+    g.last_tspin = tspin
+    g.last_b2b = b2b_bonus
+    g.last_perfect_clear = perfect
+    g.lock_count += 1
     g.can_hold = true
     spawn_next(mut g)
+}
+
+priv fn board_is_empty(g: Game) -> bool {
+    for i in 0..g.board.len() {
+        if g.board[i] != 0 { return false }
+    }
+    true
 }
 
 /// Removes full rows in place (rows above fall down) and returns how many.

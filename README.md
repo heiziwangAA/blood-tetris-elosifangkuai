@@ -64,6 +64,7 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 - 标准 SRS 旋转与踢墙，O 块旋转不位移。
 - 有落点幽灵块、暂存槽（HOLD）和接下来 3 个预览块。
 - 消行得分：1/2/3/4 行 = 100/300/500/800 × 当前等级；每消 10 行升一级。
+- T-Spin（3 角判定，含 Mini）、Back-to-Back 连锁 1.5 倍、Combo 连击（每步 +50×等级）、全清奖励（按消行数 800/1200/1800/2000×等级）。
 - 重力间隔：1 级 800 ms，每级快 70 ms，12 级起封顶 80 ms。按住软降以 20 倍重力下落（每格 +1 分），松开恢复。
 - 锁延迟：方块落地后有 500 ms 才锁定，期间移动/旋转可重置计时（每块在同一最低行最多重置 15 次，落到更低行恢复次数）；软降到底不会瞬间锁定。
 - 下一个方块在出生点被挡住时游戏结束；顶部两行塞满但未成行时也会正常判负。
@@ -104,7 +105,7 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 
 ```powershell
 $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
-& $blood test      # 64 tests passed
+& $blood test      # 71 tests passed
 & $blood check     # ok: check
 & $blood lint      # 退出码 0；本项目文件无告警，仅透传外部依赖的 advice
 & $blood build tetris.gui.main -o tetris.exe
