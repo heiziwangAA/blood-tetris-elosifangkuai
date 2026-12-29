@@ -3,8 +3,19 @@
 namespace tetris
 
 pub const BOARD_W: u64 = 10
+/// Visible rows. Above them sit BUFFER_H hidden rows (y = -BUFFER_H..-1)
+/// where pieces may lock partially or wholly; a lock entirely in the
+/// buffer is a lock-out game over. Board storage keeps visible rows first
+/// (index y*BOARD_W+x) and appends buffer rows after them.
 pub const BOARD_H: u64 = 20
-pub const PREVIEW_COUNT: u64 = 3
+pub const BUFFER_H: u64 = 4
+pub const PREVIEW_COUNT: u64 = 5
+/// How long a grounded piece waits before locking (modern guideline: 0.5 s).
+pub const LOCK_DELAY_MS: u64 = 500
+/// Successful moves/rotations while grounded that may restart the lock timer.
+pub const LOCK_RESET_LIMIT: u64 = 15
+/// Held soft drop falls this many times faster than gravity.
+pub const SOFT_DROP_FACTOR: u64 = 20
 
 /// Piece ids on the board and in the queue. 0 means an empty board cell.
 /// 1=I, 2=O, 3=T, 4=S, 5=Z, 6=J, 7=L.
@@ -24,8 +35,8 @@ pub enum Phase {
 }
 
 /// An active or previewed tetromino. `x` and `y` are the top-left of its
-/// bounding box on the 10x20 board; cells may sit at negative x only while
-/// testing a kick (a piece is never stored with an out-of-bounds cell).
+/// bounding box; y may be negative while the piece sits in the buffer rows
+/// above the visible board.
 @derive(Copy, Eq, Show)
 pub struct Piece {
     pub kind: u8,
@@ -49,14 +60,38 @@ pub struct Game {
     pub phase: Phase,
     /// Lines removed by the most recent lock (0..=4).
     pub last_clear: u64,
-    /// Bitmask of the board rows removed by the most recent lock (bit y = row y).
+    /// Bitmask of visible rows removed by the most recent lock (bit y = row
+    /// y); buffer-row clears are not masked (front-end effects only).
     pub last_clear_rows: u32,
+    /// T-spin kind of the most recent lock: 0 none, 1 mini, 2 full.
+    pub last_tspin: u8,
+    /// Whether the most recent lock earned the Back-to-Back bonus.
+    pub last_b2b: bool,
+    /// Whether the most recent lock emptied the board (perfect clear).
+    pub last_perfect_clear: bool,
+    /// Back-to-Back chain is armed (last clear was Tetris or T-spin).
+    pub b2b_active: bool,
+    /// Consecutive line-clearing locks minus one; -1 when no chain.
+    pub combo: i64,
+    /// Total pieces locked this game (front ends watch it for effects).
+    pub lock_count: u64,
+    /// Milliseconds until a grounded piece locks. While airborne after a
+    /// kick/slide off a ledge it keeps its remaining value (anti-stall).
+    pub lock_timer_ms: u64,
+    /// Lock-timer restarts used by the active piece at its lowest row so far.
+    pub lock_resets: u64,
+    /// True while the soft-drop key is held (front ends own the key state).
+    pub soft_held: bool,
+    fall_acc_ms: u64,
+    lowest_y: i64,
+    last_rotate: bool,
+    last_kick_down_fifth: bool,
 }
 
 /// Starts a fresh game. The same nonzero seed always deals the same pieces.
 pub fn Game.new(seed: u64) -> Game {
     let board: Vec<u8> = []
-    for _ in 0..(BOARD_W * BOARD_H) { board.push(0) }
+    for _ in 0..(BOARD_W * (BOARD_H + BUFFER_H)) { board.push(0) }
     let next: Vec<u8> = []
     let bag: Vec<u8> = []
     let rng: u64 = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }
@@ -74,6 +109,19 @@ pub fn Game.new(seed: u64) -> Game {
         phase: Phase.Playing,
         last_clear: 0,
         last_clear_rows: 0,
+        last_tspin: 0,
+        last_b2b: false,
+        last_perfect_clear: false,
+        b2b_active: false,
+        combo: -1,
+        lock_count: 0,
+        lock_timer_ms: LOCK_DELAY_MS,
+        lock_resets: 0,
+        soft_held: false,
+        fall_acc_ms: 0,
+        lowest_y: 0,
+        last_rotate: false,
+        last_kick_down_fifth: false,
     }
     fill_queue(mut g)
     spawn_next(mut g)
@@ -103,9 +151,8 @@ priv fn refill_bag(mut g: Game) {
 }
 
 priv fn fill_queue(mut g: Game) {
-    // Four upcoming pieces keep the three previews fed while leaving one in
-    // reserve after each spawn.
-    while g.next.len() < 4 {
+    // Keep the previews fed while leaving one in reserve after each spawn.
+    while g.next.len() < PREVIEW_COUNT + 1 {
         if g.bag.is_empty() { refill_bag(mut g) }
         let k: u8 = g.bag.pop() ?? KIND_I
         g.next.push(k)
@@ -133,7 +180,41 @@ priv fn spawn_next(mut g: Game) {
     let kind: u8 = take_front(mut g)
     fill_queue(mut g)
     g.active = Piece { kind, rot: 0, x: 3, y: 0 }
+    reset_piece_timing(mut g)
     if !fits(g, g.active) { g.phase = Phase.Over }
+}
+
+/// Fresh lock-delay / fall-accumulator state for a newly spawned piece.
+/// `soft_held` deliberately survives: holding down through a spawn keeps
+/// soft-dropping the next piece, as in the guideline games.
+priv fn reset_piece_timing(mut g: Game) {
+    g.lock_timer_ms = LOCK_DELAY_MS
+    g.lock_resets = 0
+    g.fall_acc_ms = 0
+    g.lowest_y = g.active.y
+    g.last_rotate = false
+    g.last_kick_down_fifth = false
+}
+
+/// True when the active piece cannot move one row further down.
+pub fn is_grounded(g: Game) -> bool {
+    !fits(g, Piece { y: g.active.y + 1, ..g.active })
+}
+
+/// After a successful move/rotation: reaching a new lowest row restores the
+/// reset budget; otherwise a grounded piece restarts its lock timer while
+/// budget remains.
+priv fn note_successful_shift(mut g: Game, was_grounded: bool) {
+    if g.active.y > g.lowest_y {
+        g.lowest_y = g.active.y
+        g.lock_resets = 0
+        g.lock_timer_ms = LOCK_DELAY_MS
+    } else if was_grounded && g.lock_resets < LOCK_RESET_LIMIT {
+        // Only shifts that start grounded restart the timer; sliding into
+        // the ground from the air does not spend reset budget.
+        g.lock_resets += 1
+        g.lock_timer_ms = LOCK_DELAY_MS
+    }
 }
 
 /// SRS cell offsets for one rotation of a piece, in (x, y) screen coordinates
@@ -224,19 +305,31 @@ priv fn kick_offsets(kind: u8, from: u8, to: u8) -> [(i64, i64); 5] {
     }
 }
 
-/// Whether every cell of `p` is inside the board and on an empty square. A
-/// negative y is allowed so high kicks can briefly leave the visible stack.
+/// Storage index for board coordinates; y may be in the buffer (-BUFFER_H..-1).
+priv fn board_idx(x: i64, y: i64) -> u64 {
+    if y >= 0 {
+        (y * BOARD_W.to_i64() + x).to_u64()
+    } else {
+        ((BOARD_H.to_i64() + BUFFER_H.to_i64() + y) * BOARD_W.to_i64() + x).to_u64()
+    }
+}
+
+/// Cell kind at board coordinates (buffer rows included); 0 outside.
+pub fn cell_at(g: Game, x: i64, y: i64) -> u8 {
+    if x < 0 || x >= BOARD_W.to_i64() || y < -BUFFER_H.to_i64() || y >= BOARD_H.to_i64() { return 0 }
+    g.board[board_idx(x, y)]
+}
+
+/// Whether every cell of `p` is inside the board (buffer included) and on
+/// an empty square.
 pub fn fits(g: Game, p: Piece) -> bool {
     let cells = piece_cells(p)
     for i in 0..4u64 {
         let cell = cells[i]
         let x: i64 = cell.0
         let y: i64 = cell.1
-        if x < 0 || x >= 10 || y >= 20 { return false }
-        if y >= 0 {
-            let idx: u64 = (y * 10 + x).to_u64()
-            if g.board[idx] != 0 { return false }
-        }
+        if x < 0 || x >= BOARD_W.to_i64() || y < -BUFFER_H.to_i64() || y >= BOARD_H.to_i64() { return false }
+        if g.board[board_idx(x, y)] != 0 { return false }
     }
     true
 }
@@ -244,28 +337,115 @@ pub fn fits(g: Game, p: Piece) -> bool {
 /// Tries to shift the active piece by (dx, dy). Returns true when it moved.
 pub fn try_move(mut g: Game, dx: i64, dy: i64) -> bool {
     if g.phase != Phase.Playing { return false }
+    let was_grounded: bool = is_grounded(g)
     let cand = Piece { x: g.active.x + dx, y: g.active.y + dy, ..g.active }
     if fits(g, cand) {
         g.active = cand
+        if dy == 0 {
+            g.last_rotate = false
+            g.last_kick_down_fifth = false
+            note_successful_shift(mut g, was_grounded)
+        } else if dy > 0 {
+            // Falling after a rotation cancels T-spin eligibility; a
+            // zero-row hard drop never reaches here and keeps it.
+            g.last_rotate = false
+            g.last_kick_down_fifth = false
+        }
         true
     } else {
         false
     }
 }
 
+/// Moves the active piece one row down if possible, restoring the lock-reset
+/// budget when it reaches a new lowest row. No scoring, no locking.
+priv fn step_down(mut g: Game) -> bool {
+    if !try_move(mut g, 0, 1) { return false }
+    if g.active.y > g.lowest_y {
+        g.lowest_y = g.active.y
+        g.lock_resets = 0
+        g.lock_timer_ms = LOCK_DELAY_MS
+    }
+    true
+}
+
 pub fn move_left(mut g: Game) -> bool { try_move(mut g, -1, 0) }
 pub fn move_right(mut g: Game) -> bool { try_move(mut g, 1, 0) }
 
-/// Drops one row; when blocked, locks the piece instead. Returns true only
-/// when the piece actually moved down.
+/// Drops one row for one point. When blocked the piece stays put and the
+/// lock delay (see `advance`) decides when it locks; soft drop never locks
+/// instantly. Returns true only when the piece actually moved down.
 pub fn soft_drop(mut g: Game) -> bool {
     if g.phase != Phase.Playing { return false }
-    if try_move(mut g, 0, 1) {
+    if step_down(mut g) {
         g.score += 1
         true
     } else {
-        lock_piece(mut g)
         false
+    }
+}
+
+/// Front ends report the soft-drop key state here; `advance` then falls at
+/// SOFT_DROP_FACTOR times gravity, scoring one point per row.
+pub fn set_soft_drop(mut g: Game, held: bool) {
+    if g.soft_held == held { return }
+    // Rescale the fall accumulator so switching speed keeps the same
+    // progress through the current row instead of granting or stealing time.
+    let old_interval: u64 = fall_interval_ms(g)
+    g.soft_held = held
+    let new_interval: u64 = fall_interval_ms(g)
+    g.fall_acc_ms = g.fall_acc_ms * new_interval / old_interval
+}
+
+/// Milliseconds per row at the current fall speed (gravity, or held soft drop).
+pub fn fall_interval_ms(g: Game) -> u64 {
+    let gravity: u64 = gravity_ms(g)
+    if g.soft_held {
+        let fast: u64 = gravity / SOFT_DROP_FACTOR
+        if fast == 0 { 1 } else { fast }
+    } else {
+        gravity
+    }
+}
+
+/// Advances game time by `dt_ms`: gravity (or held soft drop) pulls the piece
+/// down row by row, and a grounded piece locks once its lock delay runs out.
+/// Front ends call this every frame with the real elapsed time; pausing is
+/// simply not calling it (the phase check also guards). Large steps are
+/// consumed in order, so a lock mid-step hands the remaining time to the
+/// next piece.
+pub fn advance(mut g: Game, dt_ms: u64) {
+    if g.phase != Phase.Playing { return }
+    let remaining: u64 = dt_ms
+    while remaining > 0 && g.phase == Phase.Playing {
+        if is_grounded(g) {
+            // First grounding at a new lowest row (fall, kick or slide)
+            // restores the reset budget before the countdown runs.
+            if g.active.y > g.lowest_y {
+                g.lowest_y = g.active.y
+                g.lock_resets = 0
+                g.lock_timer_ms = LOCK_DELAY_MS
+            }
+            if remaining >= g.lock_timer_ms {
+                remaining -= g.lock_timer_ms
+                lock_piece(mut g)
+            } else {
+                g.lock_timer_ms -= remaining
+                remaining = 0
+            }
+        } else {
+            let interval: u64 = fall_interval_ms(g)
+            // Accumulator may exceed a freshly shortened (soft-drop) interval.
+            let need: u64 = if g.fall_acc_ms >= interval { 0 } else { interval - g.fall_acc_ms }
+            if remaining < need {
+                g.fall_acc_ms += remaining
+                remaining = 0
+            } else {
+                remaining -= need
+                g.fall_acc_ms = 0
+                if step_down(mut g) && g.soft_held { g.score += 1 }
+            }
+        }
     }
 }
 
@@ -278,11 +458,11 @@ pub fn hard_drop(mut g: Game) {
     lock_piece(mut g)
 }
 
-/// One gravity step. Locks and spawns a new piece when the active piece is
-/// resting on the stack or the floor.
+/// One gravity step: moves the piece down one row when it can. A resting
+/// piece does not lock here; `advance` owns the lock-delay countdown.
 pub fn tick(mut g: Game) {
     if g.phase != Phase.Playing { return }
-    if !try_move(mut g, 0, 1) { lock_piece(mut g) }
+    let _ = step_down(mut g)
 }
 
 pub fn rotate_cw(mut g: Game) -> bool { rotate(mut g, 1) }
@@ -290,6 +470,7 @@ pub fn rotate_ccw(mut g: Game) -> bool { rotate(mut g, 3) }
 
 priv fn rotate(mut g: Game, dir: u64) -> bool {
     if g.phase != Phase.Playing { return false }
+    let was_grounded: bool = is_grounded(g)
     let from: u8 = g.active.rot % 4
     let to: u8 = ((from.to_u64() + dir) % 4).to_u8()
     let kicks = kick_offsets(g.active.kind, from, to)
@@ -298,6 +479,13 @@ priv fn rotate(mut g: Game, dir: u64) -> bool {
         let cand = Piece { rot: to, x: g.active.x + k.0, y: g.active.y + k.1, ..g.active }
         if fits(g, cand) {
             g.active = cand
+            // O rotates in place; a no-op rotation must not spend lock resets.
+            if g.active.kind != KIND_O {
+                g.last_rotate = true
+                // Guideline: a downward fifth kick upgrades Mini to Full.
+                g.last_kick_down_fifth = i == 4 && k.1 == 2
+                note_successful_shift(mut g, was_grounded)
+            }
             return true
         }
     }
@@ -316,6 +504,7 @@ pub fn hold_piece(mut g: Game) {
         let held: u8 = g.hold
         g.hold = current
         g.active = Piece { kind: held, rot: 0, x: 3, y: 0 }
+        reset_piece_timing(mut g)
         if !fits(g, g.active) { g.phase = Phase.Over }
     }
     g.can_hold = false
@@ -347,68 +536,165 @@ pub fn gravity_ms(g: Game) -> u64 {
 
 /// Locks the active piece into the board, clears full rows and scores them,
 /// advances the level, then spawns the next piece (ending the game if blocked).
+/// T-spin kind for the active piece about to lock: 0 none, 1 mini, 2 full.
+/// Guideline 3-corner rule: the last successful movement was a rotation and
+/// at least three of the four diagonal corners around the T centre are
+/// filled (walls and floor count). Mini when the two front corners (the
+/// side the T points to) are not both filled.
+priv fn tspin_kind(g: Game) -> u8 {
+    if g.active.kind != KIND_T || !g.last_rotate { return 0 }
+    let cx: i64 = g.active.x + 1
+    let cy: i64 = g.active.y + 1
+    let filled: u64 = 0
+    let corners: [(i64, i64); 4] = [(cx - 1, cy - 1), (cx + 1, cy - 1), (cx - 1, cy + 1), (cx + 1, cy + 1)]
+    for i in 0..4u64 {
+        let c = corners[i]
+        if c.0 < 0 || c.0 >= BOARD_W.to_i64() || c.1 >= BOARD_H.to_i64() {
+            filled += 1
+        } else if cell_at(g, c.0, c.1) != 0 {
+            filled += 1
+        }
+    }
+    if filled < 3 { return 0 }
+    // Front corner indices per rotation: 0 up, 1 right, 2 down, 3 left.
+    let front: (u64, u64) = match g.active.rot % 4 {
+        0 => (0, 1),
+        1 => (1, 3),
+        2 => (2, 3),
+        _ => (0, 2),
+    }
+    let front_filled: u64 = 0
+    for idx in [front.0, front.1] {
+        let c = corners[idx]
+        if c.0 < 0 || c.0 >= BOARD_W.to_i64() || c.1 >= BOARD_H.to_i64() {
+            front_filled += 1
+        } else if cell_at(g, c.0, c.1) != 0 {
+            front_filled += 1
+        }
+    }
+    if front_filled == 2 || g.last_kick_down_fifth { 2 } else { 1 }
+}
+
 priv fn lock_piece(mut g: Game) {
+    let tspin: u8 = tspin_kind(g)
     let cells = piece_cells(g.active)
+    let all_above: bool = true
     for i in 0..4u64 {
         let cell = cells[i]
         let x: i64 = cell.0
         let y: i64 = cell.1
-        if x >= 0 && x < 10 && y >= 0 && y < 20 {
-            let idx: u64 = (y * 10 + x).to_u64()
-            g.board[idx] = g.active.kind
+        if y >= 0 { all_above = false }
+        if x >= 0 && x < BOARD_W.to_i64() && y >= -BUFFER_H.to_i64() && y < BOARD_H.to_i64() {
+            g.board[board_idx(x, y)] = g.active.kind
         }
     }
     let cleared: u64 = clear_lines(mut g)
-    let base: u64 = match cleared {
-        1 => 100,
-        2 => 300,
-        3 => 500,
-        4 => 800,
-        _ => 0,
+    let base: u64 = if tspin == 2 {
+        match cleared { 1 => 800, 2 => 1200, 3 => 1600, _ => 400 }
+    } else if tspin == 1 {
+        // Mini triple is unreachable (3 cleared rows fill all corners).
+        match cleared { 1 => 200, 2 => 400, _ => 100 }
+    } else {
+        match cleared { 1 => 100, 2 => 300, 3 => 500, 4 => 800, _ => 0 }
     }
-    g.score += base * g.level
+    // Back-to-Back: Tetris and T-spin line clears chain for 1.5x; a plain
+    // clear breaks the chain; a no-line lock leaves it untouched.
+    let difficult: bool = cleared == 4 || (tspin > 0 && cleared > 0)
+    let b2b_bonus: bool = difficult && g.b2b_active
+    let points: u64 = if b2b_bonus { base * 3 / 2 } else { base }
+    g.score += points * g.level
+    if difficult {
+        g.b2b_active = true
+    } else if cleared > 0 {
+        g.b2b_active = false
+    }
+    // Combo: consecutive clearing locks add 50 per chain step.
+    if cleared > 0 {
+        g.combo += 1
+        if g.combo > 0 { g.score += (50 * g.combo).to_u64() * g.level }
+    } else {
+        g.combo = -1
+    }
+    // Perfect clear: the lock emptied the whole board.
+    let perfect: bool = cleared > 0 && board_is_empty(g)
+    if perfect {
+        let pc_base: u64 = match cleared {
+            1 => 800,
+            2 => 1200,
+            3 => 1800,
+            _ => if b2b_bonus { 3200 } else { 2000 },
+        }
+        g.score += pc_base * g.level
+    }
     g.lines += cleared
     g.level = 1 + g.lines / 10
     g.last_clear = cleared
+    g.last_tspin = tspin
+    g.last_b2b = b2b_bonus
+    g.last_perfect_clear = perfect
+    g.lock_count += 1
     g.can_hold = true
-    spawn_next(mut g)
+    if all_above {
+        // Lock-out: the whole piece locked above the visible board.
+        g.phase = Phase.Over
+    } else {
+        spawn_next(mut g)
+    }
+}
+
+priv fn board_is_empty(g: Game) -> bool {
+    for i in 0..g.board.len() {
+        if g.board[i] != 0 { return false }
+    }
+    true
 }
 
 /// Removes full rows in place (rows above fall down) and returns how many.
+/// Buffer rows clear and compact too; `last_clear_rows` only masks visible
+/// rows for the front-end effects.
 priv fn clear_lines(mut g: Game) -> u64 {
+    let total: i64 = BOARD_H.to_i64() + BUFFER_H.to_i64()
+    let full_rows: Vec<bool> = []
+    for _ in 0..total.to_u64() { full_rows.push(false) }
     let mask: u32 = 0
     let cleared: u64 = 0
-    for y in 0..20u64 {
-        let full: bool = for x in 0..10u64 {
-            if g.board[y * 10 + x] == 0 { break false }
+    for r in 0..total.to_u64() {
+        let y: i64 = r.to_i64() - BUFFER_H.to_i64()
+        let full: bool = for x in 0..BOARD_W.to_i64() {
+            if cell_at(g, x, y) == 0 { break false }
         } else {
             true
         }
         if full {
-            mask |= 1u32 << y.to_u32()
+            full_rows[r] = true
             cleared += 1
+            if y >= 0 { mask |= 1u32 << y.to_u32() }
         }
     }
     g.last_clear_rows = mask
     if cleared > 0 {
-        // Walk bottom-up, moving every kept row down to the lowest free slot.
-        let write: u64 = 20
-        for k in 0..20u64 {
-            let y: u64 = 19 - k
-            if ((mask >> y.to_u32()) & 1u32) == 0 {
+        // Walk bottom-up over buffer+visible rows, moving every kept row
+        // down to the lowest free slot.
+        let write: i64 = BOARD_H.to_i64()
+        for k in 0..total.to_u64() {
+            let y: i64 = BOARD_H.to_i64() - 1 - k.to_i64()
+            if !full_rows[(y + BUFFER_H.to_i64()).to_u64()] {
                 write -= 1
                 if write != y {
-                    for x in 0..10u64 {
-                        g.board[write * 10 + x] = g.board[y * 10 + x]
+                    for x in 0..BOARD_W.to_i64() {
+                        let v: u8 = cell_at(g, x, y)
+                        g.board[board_idx(x, write)] = v
                     }
                 }
             }
         }
-        // Rows 0..write are leftover duplicates at the top; empty them.
-        for y in 0..write {
-            for x in 0..10u64 {
-                g.board[y * 10 + x] = 0
+        // Rows above the write cursor are leftover duplicates; empty them.
+        let y: i64 = write - 1
+        while y >= -BUFFER_H.to_i64() {
+            for x in 0..BOARD_W.to_i64() {
+                g.board[board_idx(x, y)] = 0
             }
+            y -= 1
         }
     }
     cleared
@@ -416,11 +702,11 @@ priv fn clear_lines(mut g: Game) -> u64 {
 
 test "seven-bag deals each tetromino once before repeating" {
     let g = Game.new(12345)
-    // The queue holds 5; pull the other pieces by spawning through the hold slot.
+    // Active plus the five previews are six distinct pieces of the bag.
     let seen: Vec<u8> = []
     seen.push(g.active.kind)
-    for slot in 0..3u64 { seen.push(preview_kind(g, slot)) }
-    // The first six are distinct and all in 1..=7.
+    for slot in 0..PREVIEW_COUNT { seen.push(preview_kind(g, slot)) }
+    assert seen.len() == 6
     for i in 0..seen.len() {
         assert seen[i] >= 1 && seen[i] <= 7
         for j in (i + 1)..seen.len() {

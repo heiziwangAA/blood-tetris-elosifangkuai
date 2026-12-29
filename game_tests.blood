@@ -21,11 +21,12 @@ priv fn board_sum(g: Game) -> u64 {
 test "a new game is ready to play" {
     let g = Game.new(7)
     assert g.phase == Phase.Playing
-    assert g.board.len() == 200
+    assert g.board.len() == 240
     assert board_sum(g) == 0
     assert g.active.kind >= 1 && g.active.kind <= 7
     assert g.active.rot == 0 && g.active.x == 3 && g.active.y == 0
-    assert g.next.len() == 4
+    assert g.next.len() == 6
+    assert preview_kind(g, 4) >= 1 && preview_kind(g, 4) <= 7
     assert preview_kind(g, 0) >= 1 && preview_kind(g, 0) <= 7
     assert preview_kind(g, 2) >= 1 && preview_kind(g, 2) <= 7
     assert preview_kind(g, 99) == 0
@@ -96,22 +97,86 @@ test "left and right movement stops at walls and at the stack" {
     assert g.active.x == 2
 }
 
-test "soft drop adds one point per row and locks at the floor" {
+test "soft drop adds one point per row and never locks instantly" {
     let g = Game.new(9)
-    let queued: u8 = preview_kind(g, 0)
     g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
     assert soft_drop(mut g)
     assert g.active.y == 1 && g.score == 1
     assert g.phase == Phase.Playing
 
+    // Resting on the floor: soft drop is refused and the piece stays live
+    // until the lock delay runs out.
     g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 18 }
     g.score = 0
     assert !soft_drop(mut g)
-    assert g.score == 0
-    assert board_at(g, 4, 18) == KIND_O && board_at(g, 5, 18) == KIND_O
-    assert board_at(g, 4, 19) == KIND_O && board_at(g, 5, 19) == KIND_O
+    assert g.score == 0 && board_sum(g) == 0
+    assert g.active.kind == KIND_O && g.active.y == 18 && g.phase == Phase.Playing
+}
+
+test "held soft drop falls twenty times faster than gravity and scores per row" {
+    let g = Game.new(91)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
+    set_soft_drop(mut g, true)
+    // Level 1 gravity is 800 ms/row, so held soft drop is 40 ms/row.
+    assert fall_interval_ms(g) == 40
+    advance(mut g, 39)
+    assert g.active.y == 0 && g.score == 0
+    advance(mut g, 1)
+    assert g.active.y == 1 && g.score == 1
+    advance(mut g, 200)
+    assert g.active.y == 6 && g.score == 6
+    set_soft_drop(mut g, false)
+    assert fall_interval_ms(g) == 800
+    advance(mut g, 799)
+    assert g.active.y == 6
+    advance(mut g, 1)
+    assert g.active.y == 7 && g.score == 6
+}
+
+test "lock delay gives a grounded piece half a second before it locks" {
+    let g = Game.new(92)
+    let queued: u8 = preview_kind(g, 0)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 18 }
+    advance(mut g, 499)
+    assert board_sum(g) == 0 && g.active.kind == KIND_O && g.lock_timer_ms == 1
+    advance(mut g, 1)
+    assert board_sum(g) == 4 && g.active.kind == queued && g.active.y == 0
+    assert g.lock_timer_ms == LOCK_DELAY_MS && g.lock_resets == 0
+}
+
+test "moving or rotating while grounded restarts the lock timer up to the cap" {
+    let g = Game.new(93)
+    g.active = Piece { kind: KIND_T, rot: 0, x: 3, y: 18 }
+    advance(mut g, 400)
+    assert g.lock_timer_ms == 100
+    assert move_left(mut g)
+    assert g.lock_timer_ms == LOCK_DELAY_MS && g.lock_resets == 1
+    advance(mut g, 400)
+    assert rotate_cw(mut g)
+    assert g.lock_timer_ms == LOCK_DELAY_MS && g.lock_resets == 2
+    // Exhaust the reset budget: further shifts no longer restart the timer.
+    g.lock_resets = LOCK_RESET_LIMIT
+    advance(mut g, 400)
+    assert move_right(mut g)
+    assert g.lock_timer_ms == 100 && g.lock_resets == LOCK_RESET_LIMIT
+    advance(mut g, 100)
     assert board_sum(g) == 4
-    assert g.active.kind == queued && g.active.y == 0 && g.phase == Phase.Playing
+}
+
+test "reaching a new lowest row restores the lock reset budget" {
+    let g = Game.new(94)
+    // A ledge at row 10: the O rests at y=8, then slides off and falls lower.
+    fill_row(mut g, 10, 0, 5, KIND_Z)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 8 }
+    g.lock_resets = LOCK_RESET_LIMIT
+    advance(mut g, 400)
+    assert move_right(mut g)
+    assert move_right(mut g)
+    assert move_right(mut g)
+    // Now past the ledge; gravity takes it to a new lowest row.
+    advance(mut g, 800)
+    assert g.active.y == 9 && g.lock_resets == 0
+    assert g.lock_timer_ms == LOCK_DELAY_MS
 }
 
 test "hard drop scores two per cell, locks, and leaves the ghost alone" {
@@ -156,7 +221,8 @@ test "a four-line Tetris scores 800 times level and levels up every ten lines" {
     hard_drop(mut g)
     assert g.last_clear == 4
     assert g.last_clear_rows == (0xFu32 << 16u32)
-    assert g.score == 16 * 2 + 800
+    // The Tetris also empties the board: perfect-clear bonus applies.
+    assert g.score == 16 * 2 + 800 + 2000 && g.last_perfect_clear && g.b2b_active
     assert g.lines == 10 && g.level == 2
     assert board_sum(g) == 0
     assert gravity_ms(g) == 730
@@ -333,14 +399,16 @@ test "pause freezes movement, gravity, and drops until resumed" {
     assert g.active.y == y0 + 1
 }
 
-test "gravity tick locks a resting piece and spawns the next one" {
+test "gravity tick rests a piece without locking; advance locks after the delay" {
     let g = Game.new(52)
     let queued: u8 = preview_kind(g, 0)
     g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 17 }
     tick(mut g)
     assert g.active.y == 18 && g.phase == Phase.Playing && board_sum(g) == 0
     tick(mut g)
-    // At y=18 the O rests on the floor; the next tick locks it.
+    // At y=18 the O rests on the floor; ticks alone never lock it.
+    assert board_sum(g) == 0 && g.active.kind == KIND_O && g.active.y == 18
+    advance(mut g, LOCK_DELAY_MS)
     assert board_sum(g) == 4 && g.active.kind == queued && g.active.y == 0
     assert board_at(g, 4, 18) == KIND_O && board_at(g, 5, 19) == KIND_O
     assert g.score == 0
@@ -427,4 +495,272 @@ test "fits rejects walls, floor, and occupied cells but allows the space above r
     g.board[1 * BOARD_W + 2] = KIND_Z
     assert !fits(g, Piece { kind: KIND_T, rot: 0, x: 2, y: 0 })
     assert fits(g, Piece { kind: KIND_T, rot: 0, x: 2, y: -1 })
+}
+
+test "switching soft drop rescales fall progress instead of granting a row" {
+    let g = Game.new(95)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
+    advance(mut g, 400)
+    assert g.active.y == 0
+    set_soft_drop(mut g, true)
+    // Half-way through the gravity row = half-way through a soft row (20 ms).
+    advance(mut g, 19)
+    assert g.active.y == 0
+    advance(mut g, 1)
+    assert g.active.y == 1 && g.score == 1
+    // Releasing near the end of a soft row keeps most of the progress.
+    advance(mut g, 39)
+    set_soft_drop(mut g, false)
+    advance(mut g, 19)
+    assert g.active.y == 1
+    advance(mut g, 1)
+    assert g.active.y == 2 && g.score == 1
+}
+
+test "sliding into the ground from the air does not spend lock resets" {
+    let g = Game.new(96)
+    fill_row(mut g, 10, 0, 5, KIND_Z)
+    // O at x=4 (cells in cols 5-6) is airborne beside the ledge (cols 0-4);
+    // sliding left puts a cell over the ledge and grounds it.
+    g.active = Piece { kind: KIND_O, rot: 0, x: 4, y: 8 }
+    assert !is_grounded(g)
+    assert move_left(mut g)
+    assert is_grounded(g)
+    assert g.lock_resets == 0 && g.lock_timer_ms == LOCK_DELAY_MS
+    // A shift that starts grounded does spend budget.
+    advance(mut g, 400)
+    assert move_right(mut g)
+    assert g.lock_resets == 1 && g.lock_timer_ms == LOCK_DELAY_MS
+}
+
+test "advance carries leftover time across a lock to the next piece" {
+    let g = Game.new(97)
+    let queued: u8 = preview_kind(g, 0)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 18 }
+    // 500 ms locks the O; the remaining 800 ms is one gravity row for the next.
+    advance(mut g, 1300)
+    assert board_sum(g) == 4
+    assert g.active.kind == queued && g.active.y == 1
+    // Paused and over games ignore advance entirely.
+    pause(mut g)
+    advance(mut g, 5000)
+    assert g.active.y == 1 && board_sum(g) == 4
+}
+
+priv fn setup_tspin_double(mut g: Game) {
+    for i in 0..g.board.len() { g.board[i] = 0 }
+    fill_row(mut g, 18, 0, 3, KIND_Z)
+    fill_row(mut g, 18, 6, 10, KIND_Z)
+    fill_row(mut g, 19, 0, 4, KIND_Z)
+    fill_row(mut g, 19, 5, 10, KIND_Z)
+    g.board[17 * BOARD_W + 3] = KIND_Z
+    // T pointing right in the slot; rotating down completes the double.
+    g.active = Piece { kind: KIND_T, rot: 1, x: 3, y: 17 }
+}
+
+test "t-spin double scores 1200 and arms back-to-back" {
+    let g = Game.new(101)
+    setup_tspin_double(mut g)
+    assert rotate_cw(mut g)
+    assert g.active.rot == 2
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.last_tspin == 2 && g.last_clear == 2
+    assert g.score == 1200 && g.b2b_active && !g.last_b2b
+    assert g.combo == 0
+}
+
+test "back-to-back t-spin pays 1.5x and a plain clear breaks the chain" {
+    let g = Game.new(102)
+    setup_tspin_double(mut g)
+    assert rotate_cw(mut g)
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.score == 1200
+    setup_tspin_double(mut g)
+    assert rotate_cw(mut g)
+    advance(mut g, LOCK_DELAY_MS)
+    // 1200 * 1.5 = 1800, plus 50 combo for the second consecutive clear.
+    assert g.last_b2b && g.combo == 1
+    assert g.score == 1200 + 1800 + 50
+    // Plain single: 100 + 100 combo (third consecutive), chain breaks.
+    for i in 0..g.board.len() { g.board[i] = 0 }
+    fill_row(mut g, 19, 0, 9, KIND_Z)
+    g.active = Piece { kind: KIND_I, rot: 1, x: 7, y: 16 }
+    hard_drop(mut g)
+    assert g.last_tspin == 0 && !g.b2b_active && g.combo == 2
+    assert g.score == 1200 + 1800 + 50 + 100 + 100
+    // A no-line lock resets the combo.
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
+    hard_drop(mut g)
+    assert g.combo == -1
+}
+
+test "t-spin mini scores 100 and needs a rotation as the last move" {
+    let g = Game.new(103)
+    g.board[17 * BOARD_W + 0] = KIND_Z
+    g.board[19 * BOARD_W + 0] = KIND_Z
+    g.board[19 * BOARD_W + 2] = KIND_Z
+    g.active = Piece { kind: KIND_T, rot: 0, x: 0, y: 17 }
+    assert rotate_cw(mut g)
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.last_tspin == 1 && g.last_clear == 0 && g.score == 100
+
+    // Same slot reached by sliding (no rotation) is not a T-spin.
+    let h = Game.new(104)
+    h.board[17 * BOARD_W + 0] = KIND_Z
+    h.board[19 * BOARD_W + 0] = KIND_Z
+    h.board[19 * BOARD_W + 2] = KIND_Z
+    h.active = Piece { kind: KIND_T, rot: 1, x: 1, y: 17 }
+    assert move_left(mut h)
+    advance(mut h, LOCK_DELAY_MS)
+    assert h.last_tspin == 0 && h.score == 0
+}
+
+test "perfect clear single adds 800" {
+    let g = Game.new(105)
+    fill_row(mut g, 19, 0, 9, KIND_Z)
+    // Only the bottom cell of the vertical I survives the clear, so use a
+    // horizontal I completing the last row of an otherwise empty board.
+    for i in 0..g.board.len() { g.board[i] = 0 }
+    fill_row(mut g, 19, 0, 6, KIND_Z)
+    g.active = Piece { kind: KIND_I, rot: 0, x: 6, y: 18 }
+    hard_drop(mut g)
+    assert g.last_clear == 1 && g.last_perfect_clear
+    assert board_sum(g) == 0
+    assert g.score == 100 + 800
+}
+
+test "falling after a rotation cancels t-spin; zero-row hard drop keeps it" {
+    // Rotate into the mini slot one row above it, then soft-drop in: no T-spin.
+    let g = Game.new(106)
+    g.board[17 * BOARD_W + 0] = KIND_Z
+    g.board[19 * BOARD_W + 0] = KIND_Z
+    g.board[19 * BOARD_W + 2] = KIND_Z
+    g.active = Piece { kind: KIND_T, rot: 0, x: 0, y: 16 }
+    assert rotate_cw(mut g)
+    assert soft_drop(mut g)
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.last_tspin == 0
+
+    // Rotate in place on the ground and hard-drop zero rows: T-spin stands.
+    let h = Game.new(107)
+    h.board[17 * BOARD_W + 0] = KIND_Z
+    h.board[19 * BOARD_W + 0] = KIND_Z
+    h.board[19 * BOARD_W + 2] = KIND_Z
+    h.active = Piece { kind: KIND_T, rot: 0, x: 0, y: 17 }
+    assert rotate_cw(mut h)
+    hard_drop(mut h)
+    assert h.last_tspin == 1 && h.score == 100
+}
+
+test "downward fifth kick upgrades a mini-looking t-spin to full" {
+    let g = Game.new(108)
+    // Blockers force the 0->1 rotation through kicks 1-4 to the fifth
+    // test (-1, +2); the landing slot has only one front corner filled.
+    g.board[17 * BOARD_W + 4] = KIND_Z
+    g.board[15 * BOARD_W + 3] = KIND_Z
+    g.board[17 * BOARD_W + 2] = KIND_Z
+    g.board[19 * BOARD_W + 2] = KIND_Z
+    g.active = Piece { kind: KIND_T, rot: 0, x: 3, y: 15 }
+    assert rotate_cw(mut g)
+    assert g.active.rot == 1 && g.active.x == 2 && g.active.y == 17
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.last_tspin == 2 && g.score == 400
+}
+
+test "combo bonus scales with level" {
+    let g = Game.new(109)
+    g.lines = 20
+    g.level = 3
+    for round in 0..2u64 {
+        for i in 0..g.board.len() { g.board[i] = 0 }
+        fill_row(mut g, 19, 0, 9, KIND_Z)
+        g.board[18 * BOARD_W + 0] = KIND_Z
+        g.active = Piece { kind: KIND_I, rot: 1, x: 7, y: 16 }
+        hard_drop(mut g)
+        assert g.last_clear == 1
+    }
+    // Two singles at level 3: 300 + (300 + 50 combo x level 3).
+    assert g.combo == 1
+    assert g.score == 300 + 300 + 150
+}
+
+test "locking partially above the board keeps buffer cells" {
+    let g = Game.new(111)
+    // Stack fills rows 1..19 in cols 0-1, so an O dropped there rests with
+    // its top half in the buffer (y=-1) and bottom half visible (y=0),
+    // clear of the spawn area.
+    for y in 1..20u64 {
+        g.board[y * BOARD_W + 0] = KIND_Z
+        g.board[y * BOARD_W + 1] = KIND_Z
+    }
+    g.active = Piece { kind: KIND_O, rot: 0, x: -1, y: -1 }
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.phase == Phase.Playing
+    assert cell_at(g, 0, -1) == KIND_O && cell_at(g, 1, -1) == KIND_O
+    assert cell_at(g, 0, 0) == KIND_O && cell_at(g, 1, 0) == KIND_O
+}
+
+test "locking entirely above the board is a lock-out game over" {
+    let g = Game.new(112)
+    for y in 0..20u64 {
+        g.board[y * BOARD_W + 4] = KIND_Z
+        g.board[y * BOARD_W + 5] = KIND_Z
+    }
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: -2 }
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.phase == Phase.Over
+    assert cell_at(g, 4, -2) == KIND_O && cell_at(g, 5, -1) == KIND_O
+}
+
+test "buffer rows clear and compact into the visible board" {
+    let g = Game.new(113)
+    // Fill visible row 0 and buffer row -1 except col 9, with a stack
+    // under col 9 so a vertical I rests spanning both rows; locking it
+    // clears both, and its two buffer cells compact down two rows.
+    fill_row(mut g, 0, 0, 9, KIND_Z)
+    for x in 0..9i64 {
+        g.board[board_idx(x, -1)] = KIND_Z
+    }
+    for y in 1..20u64 {
+        g.board[y * BOARD_W + 9] = KIND_Z
+    }
+    g.active = Piece { kind: KIND_I, rot: 1, x: 7, y: -3 }
+    hard_drop(mut g)
+    assert g.last_clear == 2
+    assert g.phase == Phase.Playing
+    assert board_sum(g) == 21
+    assert cell_at(g, 9, -1) == KIND_I && cell_at(g, 9, 0) == KIND_I
+}
+
+test "lock-out still ends the game when the lock also clears a buffer row" {
+    let g = Game.new(114)
+    // Buffer row -1 full except cols 4-5; visible stack under cols 4-5.
+    for x in 0..10i64 {
+        if x != 4 && x != 5 { g.board[board_idx(x, -1)] = KIND_Z }
+    }
+    for y in 0..20u64 {
+        g.board[y * BOARD_W + 4] = KIND_Z
+        g.board[y * BOARD_W + 5] = KIND_Z
+    }
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: -2 }
+    advance(mut g, LOCK_DELAY_MS)
+    assert g.last_clear == 1
+    assert g.phase == Phase.Over
+}
+
+test "a pure buffer-row clear compacts and masks no visible rows" {
+    let g = Game.new(115)
+    for x in 0..9i64 {
+        g.board[board_idx(x, -1)] = KIND_Z
+    }
+    for y in 0..20u64 {
+        g.board[y * BOARD_W + 9] = KIND_Z
+    }
+    g.active = Piece { kind: KIND_I, rot: 1, x: 7, y: -3 }
+    hard_drop(mut g)
+    assert g.last_clear == 1 && g.last_clear_rows == 0
+    assert g.phase == Phase.Playing
+    // The I's three buffer cells compact one row down.
+    assert cell_at(g, 9, -2) == KIND_I && cell_at(g, 9, -1) == KIND_I
+    assert cell_at(g, 9, 0) == KIND_I
 }

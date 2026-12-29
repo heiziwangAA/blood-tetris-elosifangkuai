@@ -7,6 +7,8 @@ pub const TICK_MS: i64 = 16
 pub const FX_POPUP_NS: u64 = 900_000_000
 pub const LEVELUP_NS: u64 = 1_500_000_000
 priv const SAVE_INTERVAL_NS: u64 = 700_000_000
+/// Frame cap for one `advance` step (tab-out / stall protection).
+priv const MAX_DT_MS: u64 = 250
 
 @derive(Copy, Eq)
 pub enum Msg {
@@ -29,9 +31,13 @@ pub struct State {
     pub best: u64,
     pub started: bool,
     pub ticking: bool,
-    pub next_fall_ns: u64,
+    pub last_tick_ns: u64,
+    pub soft: tetris.SoftHold,
+    pub shift: tetris.ShiftHold,
     pub fx_at_ns: u64,
     pub fx_gain: u64,
+    pub fx_label: str,
+    fx_lock_count: u64,
     pub levelup_at_ns: u64,
     pub levelup_level: u64,
     pub new_record: bool,
@@ -47,9 +53,13 @@ pub fn new_state(move game: tetris.Game, best: u64) -> State {
         best,
         started: false,
         ticking: false,
-        next_fall_ns: 0,
+        last_tick_ns: 0,
+        soft: tetris.SoftHold.new(),
+        shift: tetris.ShiftHold.new(),
         fx_at_ns: 0,
         fx_gain: 0,
+        fx_label: "",
+        fx_lock_count: 0,
         levelup_at_ns: 0,
         levelup_level: 0,
         new_record: false,
@@ -64,9 +74,6 @@ priv fn new_game(now: u64) -> tetris.Game {
     tetris.Game.new(now ^ 0x9E37_79B9_7F4A_7C15)
 }
 
-priv fn gravity_ns(game: tetris.Game) -> u64 {
-    tetris.gravity_ms(game) * 1_000_000
-}
 
 // --- State machine -------------------------------------------------------------
 
@@ -83,9 +90,13 @@ priv fn begin_round(mut s: State, now: u64) {
     s.ticking = true
     s.record_before = s.best
     s.new_record = false
-    s.next_fall_ns = now + gravity_ns(s.game)
+    s.last_tick_ns = now
+    tetris.release(mut s.soft)
+    tetris.shift_clear(mut s.shift)
     s.fx_at_ns = 0
     s.fx_gain = 0
+    s.fx_label = ""
+    s.fx_lock_count = 0
     s.levelup_at_ns = 0
     s.levelup_level = 0
 }
@@ -97,17 +108,35 @@ priv fn restart_round(mut s: State, now: u64) {
     s.ticking = true
     s.record_before = s.best
     s.new_record = false
-    s.next_fall_ns = now + gravity_ns(s.game)
+    s.last_tick_ns = now
+    tetris.release(mut s.soft)
+    tetris.shift_clear(mut s.shift)
     s.fx_at_ns = 0
     s.fx_gain = 0
+    s.fx_label = ""
+    s.fx_lock_count = 0
     s.levelup_at_ns = 0
     s.levelup_level = 0
 }
 
 priv fn after_play(mut s: State, now: u64, score_before: u64, lines_before: u64, level_before: u64) {
-    if s.game.lines > lines_before {
-        s.fx_at_ns = now
-        s.fx_gain = if s.game.score >= score_before { s.game.score - score_before } else { 0 }
+    if s.game.lock_count != s.fx_lock_count {
+        s.fx_lock_count = s.game.lock_count
+        if (s.game.lines > lines_before || s.game.last_tspin > 0) && s.game.score > score_before {
+            s.fx_at_ns = now
+            s.fx_gain = s.game.score - score_before
+            s.fx_label = if s.game.last_perfect_clear {
+                "全清！"
+            } else if s.game.last_tspin == 2 {
+                "T-SPIN "
+            } else if s.game.last_tspin == 1 {
+                "T-SPIN MINI "
+            } else if s.game.last_b2b {
+                "B2B "
+            } else {
+                ""
+            }
+        }
     }
     if s.game.level > level_before {
         s.levelup_at_ns = now
@@ -138,13 +167,34 @@ pub fn update(mut s: State, msg: Msg, now: u64) {
                 s.saved_best = s.best
                 s.last_save_ns = now
             }
-            if s.started && s.game.phase == tetris.Phase.Playing && now >= s.next_fall_ns {
+            if s.started && s.game.phase == tetris.Phase.Playing && s.last_tick_ns > 0 && now > s.last_tick_ns + 1_000_000_000 {
+                // pkg/ui has no window-focus message; a >1 s tick gap means
+                // the window was unfocused/minimized, so pause like the
+                // terminal edition does on focus loss.
+                tetris.pause(mut s.game)
+                tetris.release(mut s.soft)
+                tetris.shift_clear(mut s.shift)
+                flush_save(mut s, now)
+                s.last_tick_ns = now
+            } else if s.started && s.game.phase == tetris.Phase.Playing {
                 let sb: u64 = s.game.score
                 let lb: u64 = s.game.lines
                 let vb: u64 = s.game.level
-                tetris.tick(mut s.game)
-                s.next_fall_ns = now + gravity_ns(s.game)
+                tetris.set_soft_drop(mut s.game, tetris.held(s.soft, now))
+                let auto_dir: i64 = tetris.shift_poll(mut s.shift, now)
+                if auto_dir != 0 { let _ = tetris.try_move(mut s.game, auto_dir, 0) }
+                let dt_ms: u64 = if now > s.last_tick_ns { (now - s.last_tick_ns) / 1_000_000 } else { 0 }
+                if dt_ms > MAX_DT_MS {
+                    tetris.advance(mut s.game, MAX_DT_MS)
+                    s.last_tick_ns = now
+                } else {
+                    tetris.advance(mut s.game, dt_ms)
+                    // Keep the sub-millisecond remainder for the next frame.
+                    s.last_tick_ns += dt_ms * 1_000_000
+                }
                 after_play(mut s, now, sb, lb, vb)
+            } else {
+                s.last_tick_ns = now
             }
         },
         Msg.Confirm => {
@@ -152,7 +202,7 @@ pub fn update(mut s: State, msg: Msg, now: u64) {
                 begin_round(mut s, now)
             } else if s.game.phase == tetris.Phase.Paused {
                 tetris.resume(mut s.game)
-                s.next_fall_ns = now + gravity_ns(s.game)
+                s.last_tick_ns = now
             } else if s.game.phase == tetris.Phase.Over {
                 restart_round(mut s, now)
             }
@@ -161,10 +211,12 @@ pub fn update(mut s: State, msg: Msg, now: u64) {
             if !s.started { return }
             if s.game.phase == tetris.Phase.Playing {
                 tetris.pause(mut s.game)
+                tetris.release(mut s.soft)
+                tetris.shift_clear(mut s.shift)
                 flush_save(mut s, now)
             } else if s.game.phase == tetris.Phase.Paused {
                 tetris.resume(mut s.game)
-                s.next_fall_ns = now + gravity_ns(s.game)
+                s.last_tick_ns = now
             }
         },
         Msg.Restart => {
@@ -188,11 +240,15 @@ pub fn update(mut s: State, msg: Msg, now: u64) {
                 Msg.Hold => tetris.Command.Hold,
                 _ => tetris.Command.None,
             }
-            if tetris.apply_play(mut s.game, cmd) {
-                match msg {
-                    Msg.SoftDrop | Msg.HardDrop | Msg.Hold => { s.next_fall_ns = now + gravity_ns(s.game) },
-                    _ => (),
-                }
+            // Soft drop: first press drops one row; repeats only keep the
+            // held acceleration alive (see tetris.SoftHold).
+            let fire: bool = match msg {
+                Msg.SoftDrop => tetris.press(mut s.soft, now),
+                Msg.Left => tetris.shift_press(mut s.shift, -1, now),
+                Msg.Right => tetris.shift_press(mut s.shift, 1, now),
+                _ => true,
+            }
+            if fire && tetris.apply_play(mut s.game, cmd) {
                 after_play(mut s, now, sb, lb, vb)
             }
         },
@@ -664,7 +720,7 @@ priv fn draw_popups(s: State, mut v: ui.View<Msg>, now: u64) {
         v.col("clear_layer", ui.Box { w: .Fixed { pt: BOARD_W }, h: .Fixed { pt: BOARD_H }, align: .Center, justify: .Start }) { mut v =>
             v.spacer("clear_top", .Fixed { pt: 1.0 }, .Fixed { pt: 14.0 })
             v.row("clear_pill", ui.Box { w: .Hug, h: .Hug, style: pill, align: .Center }) { mut v =>
-                v.text("clear_text", "本次 +${s.fx_gain}", txt)
+                v.text("clear_text", "${s.fx_label}本次 +${s.fx_gain}", txt)
             }
         }
     }
@@ -688,9 +744,9 @@ priv fn draw_popups(s: State, mut v: ui.View<Msg>, now: u64) {
 priv fn draw_right(s: State, mut v: ui.View<Msg>) {
     let card = card_style(mut v)
     v.col("right_col", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 630.0 }, gap: 12.0 }) { mut v =>
-        v.col("next_card", ui.Box { w: .Fill, h: .Fixed { pt: 300.0 }, style: card, gap: 8.0 }) { mut v =>
-            card_title(mut v, "接下来", "3 个预览")
-            for slot in 0..3u64 {
+        v.col("next_card", ui.Box { w: .Fill, h: .Fixed { pt: 340.0 }, style: card, gap: 6.0 }) { mut v =>
+            card_title(mut v, "接下来", "5 个预览")
+            for slot in 0..tetris.PREVIEW_COUNT {
                 let kind: u8 = tetris.preview_kind(s.game, slot)
                 let accent: bool = slot == 0
                 let well = v.style(ui.Style {
@@ -700,8 +756,8 @@ priv fn draw_right(s: State, mut v: ui.View<Msg>) {
                     border: .Some(if accent { rgba(0x22d3ee, 0.42) } else { rgba(0x94a3b8, 0.10) }),
                     pad: ui.Insets.all(6.0),
                 })
-                v.stack_ix(slot, ui.Box { w: .Fill, h: .Fixed { pt: 76.0 }, style: well }) { mut v =>
-                    v.canvas("next_cv", ui.Size { w: 200.0, h: 64.0 }, { mut c, _t => paint_preview(mut c, kind, 200.0, 64.0) })
+                v.stack_ix(slot, ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, style: well }) { mut v =>
+                    v.canvas("next_cv", ui.Size { w: 200.0, h: 44.0 }, { mut c, _t => paint_preview(mut c, kind, 200.0, 44.0) })
                 }
             }
         }

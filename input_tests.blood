@@ -101,3 +101,84 @@ test "key releases are ignored so Kitty terminals never double-fire" {
     assert command_for(key('q', 0, terminal.KEY_REPEAT, 'q', Option<u32>.None)) == Command.Quit
     assert command_for(key(terminal.KEY_LEFT, 0, terminal.KEY_REPEAT, terminal.KEY_LEFT, Option<u32>.None)) == Command.Left
 }
+
+test "SoftHold tap, repeat, expiry and release" {
+    let h = SoftHold.new()
+    let t: u64 = 1_000_000_000
+    assert press(mut h, t)
+    assert !held(h, t)
+    // Repeat within the arm window: held, no immediate row.
+    assert !press(mut h, t + 500_000_000)
+    assert held(h, t + 500_000_000)
+    assert !press(mut h, t + 600_000_000)
+    assert held(h, t + 770_000_000)
+    assert !held(h, t + 800_000_000)
+    // After expiry a press is a fresh tap again.
+    assert press(mut h, t + 2_000_000_000)
+    release(mut h)
+    assert !held(h, t + 2_000_000_000)
+    assert press(mut h, t + 2_100_000_000)
+}
+
+test "is_soft_release only matches down-key releases" {
+    assert is_soft_release(key(terminal.KEY_DOWN, 0, terminal.KEY_RELEASE, terminal.KEY_DOWN, Option<u32>.None))
+    assert !is_soft_release(key(terminal.KEY_DOWN, 0, terminal.KEY_PRESS, terminal.KEY_DOWN, Option<u32>.None))
+    assert !is_soft_release(key(terminal.KEY_LEFT, 0, terminal.KEY_RELEASE, terminal.KEY_LEFT, Option<u32>.None))
+}
+
+test "ShiftHold tap, auto-shift, opposite takeover, expiry and release" {
+    let h = ShiftHold.new()
+    let t: u64 = 1_000_000_000
+    // Tap: one immediate cell, no auto-shift afterwards.
+    assert shift_press(mut h, -1, t)
+    assert shift_poll(mut h, t + 500_000_000) == 0
+    // Hold: first repeat engages, then one step per ARR_MS.
+    assert shift_press(mut h, 1, t + 1_000_000_000)
+    assert !shift_press(mut h, 1, t + 1_500_000_000)
+    assert shift_poll(mut h, t + 1_529_000_000) == 0
+    assert shift_poll(mut h, t + 1_530_000_000) == 1
+    assert shift_poll(mut h, t + 1_545_000_000) == 0
+    assert !shift_press(mut h, 1, t + 1_550_000_000)
+    assert shift_poll(mut h, t + 1_560_000_000) == 1
+    // Opposite press takes over with an immediate cell.
+    assert shift_press(mut h, -1, t + 1_570_000_000)
+    assert shift_poll(mut h, t + 1_700_000_000) == 0
+    // Release clears the matching direction only.
+    assert !shift_press(mut h, -1, t + 1_800_000_000)
+    shift_release(mut h, 1)
+    assert shift_poll(mut h, t + 1_900_000_000) == -1
+    shift_release(mut h, -1)
+    assert shift_poll(mut h, t + 2_000_000_000) == 0
+    // Expiry: repeats stop, auto-shift stops shortly after.
+    assert shift_press(mut h, 1, t + 3_000_000_000)
+    assert !shift_press(mut h, 1, t + 3_400_000_000)
+    assert shift_poll(mut h, t + 3_600_000_000) == 0
+}
+
+test "fast double-taps stay taps for shift and soft drop" {
+    let t: u64 = 5_000_000_000
+    let h = ShiftHold.new()
+    assert shift_press(mut h, -1, t)
+    // 150 ms later is a finesse double-tap, not an OS repeat.
+    assert shift_press(mut h, -1, t + 150_000_000)
+    assert shift_poll(mut h, t + 400_000_000) == 0
+    // A repeat after a hold-like gap engages auto-shift.
+    assert !shift_press(mut h, -1, t + 650_000_000)
+    assert shift_poll(mut h, t + 680_000_000) == -1
+    // After expiry, the next press is fresh again.
+    assert shift_press(mut h, -1, t + 2_000_000_000)
+
+    let sh = SoftHold.new()
+    assert press(mut sh, t)
+    assert press(mut sh, t + 150_000_000)
+    assert !held(sh, t + 150_000_000)
+    assert !press(mut sh, t + 650_000_000)
+    assert held(sh, t + 650_000_000)
+}
+
+test "shift_release_dir maps releases only" {
+    assert shift_release_dir(key(terminal.KEY_LEFT, 0, terminal.KEY_RELEASE, terminal.KEY_LEFT, Option<u32>.None)) == -1
+    assert shift_release_dir(key(terminal.KEY_RIGHT, 0, terminal.KEY_RELEASE, terminal.KEY_RIGHT, Option<u32>.None)) == 1
+    assert shift_release_dir(key(terminal.KEY_LEFT, 0, terminal.KEY_PRESS, terminal.KEY_LEFT, Option<u32>.None)) == 0
+    assert shift_release_dir(key(terminal.KEY_DOWN, 0, terminal.KEY_RELEASE, terminal.KEY_DOWN, Option<u32>.None)) == 0
+}
