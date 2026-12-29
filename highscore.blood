@@ -11,6 +11,8 @@ pub fn load_best() -> u64 needs { std.sys.Fs } {
 }
 
 /// Best-effort save: a read-only directory must not block quitting.
+/// `std.sys.write_text` replaces the file atomically (sibling temp file,
+/// fsync, rename), so a crash mid-save cannot corrupt the previous best.
 pub fn save_best(best: u64) needs { std.sys.Fs } {
     if best == 0 { return }
     let _ = std.sys.write_text(BEST_FILE, "${best}\n") ?? ()

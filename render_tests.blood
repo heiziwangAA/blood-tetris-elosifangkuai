@@ -46,7 +46,7 @@ test "an 80x24 Chinese frame shows the title, empty board, panel and all control
 
     assert row_text(grid, 2).contains("暂存")
     assert row_text(grid, 3).contains("（暂无）")
-    assert row_text(grid, 6).contains("接下来")
+    assert row_text(grid, 5).contains("接下来")
     assert row_text(grid, 17).contains("得分")
     assert row_text(grid, 20).contains("最高分")
     assert row_text(grid, 18).contains("0")
@@ -126,7 +126,7 @@ test "a hard-dropped piece becomes a solid block on the floor" {
     assert terminal.cell_text(grid, board_cell_col(6), board_cell_row(19)) == "·"
 }
 
-test "hold and the three next previews draw with the right piece colours" {
+test "hold and the five next previews draw with the right piece colours" {
     let grid = grid_of(80, 24)
     let g = Game.new(11)
     let first: u8 = g.active.kind
@@ -141,15 +141,18 @@ test "hold and the three next previews draw with the right piece colours" {
     assert fg_at(grid, hc, hr) == piece_color(first)
     assert !row_text(grid, 3).contains("（暂无）")
 
-    // Next previews at y=7, 10 and 13.
-    for slot in 0..3u64 {
+    // Next previews at y=6, 8, 10, 12 and 14; every cell must be visible
+    // (the fifth preview must not be clipped by the row-16 divider).
+    for slot in 0..5u64 {
         let kind = preview_kind(g, slot)
         assert kind >= 1 && kind <= 7
         let cells = cell_offsets(kind, 0u8)
-        let col = 35 + cells[0].0.to_u64() * 3
-        let row = 7 + slot * 3 + cells[0].1.to_u64()
-        assert terminal.cell_text(grid, col, row) == "█"
-        assert fg_at(grid, col, row) == piece_color(kind)
+        for i in 0..4u64 {
+            let col = 35 + cells[i].0.to_u64() * 3
+            let row = 6 + slot * 2 + cells[i].1.to_u64()
+            assert terminal.cell_text(grid, col, row) == "█"
+            assert fg_at(grid, col, row) == piece_color(kind)
+        }
     }
 }
 

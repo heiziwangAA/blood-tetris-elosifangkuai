@@ -9,7 +9,7 @@ pub const BOARD_W: u64 = 10
 /// (index y*BOARD_W+x) and appends buffer rows after them.
 pub const BOARD_H: u64 = 20
 pub const BUFFER_H: u64 = 4
-pub const PREVIEW_COUNT: u64 = 3
+pub const PREVIEW_COUNT: u64 = 5
 /// How long a grounded piece waits before locking (modern guideline: 0.5 s).
 pub const LOCK_DELAY_MS: u64 = 500
 /// Successful moves/rotations while grounded that may restart the lock timer.
@@ -151,9 +151,8 @@ priv fn refill_bag(mut g: Game) {
 }
 
 priv fn fill_queue(mut g: Game) {
-    // Four upcoming pieces keep the three previews fed while leaving one in
-    // reserve after each spawn.
-    while g.next.len() < 4 {
+    // Keep the previews fed while leaving one in reserve after each spawn.
+    while g.next.len() < PREVIEW_COUNT + 1 {
         if g.bag.is_empty() { refill_bag(mut g) }
         let k: u8 = g.bag.pop() ?? KIND_I
         g.next.push(k)
@@ -309,15 +308,15 @@ priv fn kick_offsets(kind: u8, from: u8, to: u8) -> [(i64, i64); 5] {
 /// Storage index for board coordinates; y may be in the buffer (-BUFFER_H..-1).
 priv fn board_idx(x: i64, y: i64) -> u64 {
     if y >= 0 {
-        (y * 10 + x).to_u64()
+        (y * BOARD_W.to_i64() + x).to_u64()
     } else {
-        ((20 + BUFFER_H.to_i64() + y) * 10 + x).to_u64()
+        ((BOARD_H.to_i64() + BUFFER_H.to_i64() + y) * BOARD_W.to_i64() + x).to_u64()
     }
 }
 
 /// Cell kind at board coordinates (buffer rows included); 0 outside.
 pub fn cell_at(g: Game, x: i64, y: i64) -> u8 {
-    if x < 0 || x >= 10 || y < -BUFFER_H.to_i64() || y >= 20 { return 0 }
+    if x < 0 || x >= BOARD_W.to_i64() || y < -BUFFER_H.to_i64() || y >= BOARD_H.to_i64() { return 0 }
     g.board[board_idx(x, y)]
 }
 
@@ -329,7 +328,7 @@ pub fn fits(g: Game, p: Piece) -> bool {
         let cell = cells[i]
         let x: i64 = cell.0
         let y: i64 = cell.1
-        if x < 0 || x >= 10 || y < -BUFFER_H.to_i64() || y >= 20 { return false }
+        if x < 0 || x >= BOARD_W.to_i64() || y < -BUFFER_H.to_i64() || y >= BOARD_H.to_i64() { return false }
         if g.board[board_idx(x, y)] != 0 { return false }
     }
     true
@@ -550,7 +549,7 @@ priv fn tspin_kind(g: Game) -> u8 {
     let corners: [(i64, i64); 4] = [(cx - 1, cy - 1), (cx + 1, cy - 1), (cx - 1, cy + 1), (cx + 1, cy + 1)]
     for i in 0..4u64 {
         let c = corners[i]
-        if c.0 < 0 || c.0 >= 10 || c.1 >= 20 {
+        if c.0 < 0 || c.0 >= BOARD_W.to_i64() || c.1 >= BOARD_H.to_i64() {
             filled += 1
         } else if cell_at(g, c.0, c.1) != 0 {
             filled += 1
@@ -567,7 +566,7 @@ priv fn tspin_kind(g: Game) -> u8 {
     let front_filled: u64 = 0
     for idx in [front.0, front.1] {
         let c = corners[idx]
-        if c.0 < 0 || c.0 >= 10 || c.1 >= 20 {
+        if c.0 < 0 || c.0 >= BOARD_W.to_i64() || c.1 >= BOARD_H.to_i64() {
             front_filled += 1
         } else if cell_at(g, c.0, c.1) != 0 {
             front_filled += 1
@@ -585,7 +584,7 @@ priv fn lock_piece(mut g: Game) {
         let x: i64 = cell.0
         let y: i64 = cell.1
         if y >= 0 { all_above = false }
-        if x >= 0 && x < 10 && y >= -BUFFER_H.to_i64() && y < 20 {
+        if x >= 0 && x < BOARD_W.to_i64() && y >= -BUFFER_H.to_i64() && y < BOARD_H.to_i64() {
             g.board[board_idx(x, y)] = g.active.kind
         }
     }
@@ -654,14 +653,14 @@ priv fn board_is_empty(g: Game) -> bool {
 /// Buffer rows clear and compact too; `last_clear_rows` only masks visible
 /// rows for the front-end effects.
 priv fn clear_lines(mut g: Game) -> u64 {
-    let total: i64 = 20 + BUFFER_H.to_i64()
+    let total: i64 = BOARD_H.to_i64() + BUFFER_H.to_i64()
     let full_rows: Vec<bool> = []
     for _ in 0..total.to_u64() { full_rows.push(false) }
     let mask: u32 = 0
     let cleared: u64 = 0
     for r in 0..total.to_u64() {
         let y: i64 = r.to_i64() - BUFFER_H.to_i64()
-        let full: bool = for x in 0..10i64 {
+        let full: bool = for x in 0..BOARD_W.to_i64() {
             if cell_at(g, x, y) == 0 { break false }
         } else {
             true
@@ -676,13 +675,13 @@ priv fn clear_lines(mut g: Game) -> u64 {
     if cleared > 0 {
         // Walk bottom-up over buffer+visible rows, moving every kept row
         // down to the lowest free slot.
-        let write: i64 = 20
+        let write: i64 = BOARD_H.to_i64()
         for k in 0..total.to_u64() {
-            let y: i64 = 19 - k.to_i64()
+            let y: i64 = BOARD_H.to_i64() - 1 - k.to_i64()
             if !full_rows[(y + BUFFER_H.to_i64()).to_u64()] {
                 write -= 1
                 if write != y {
-                    for x in 0..10i64 {
+                    for x in 0..BOARD_W.to_i64() {
                         let v: u8 = cell_at(g, x, y)
                         g.board[board_idx(x, write)] = v
                     }
@@ -692,7 +691,7 @@ priv fn clear_lines(mut g: Game) -> u64 {
         // Rows above the write cursor are leftover duplicates; empty them.
         let y: i64 = write - 1
         while y >= -BUFFER_H.to_i64() {
-            for x in 0..10i64 {
+            for x in 0..BOARD_W.to_i64() {
                 g.board[board_idx(x, y)] = 0
             }
             y -= 1
@@ -703,11 +702,11 @@ priv fn clear_lines(mut g: Game) -> u64 {
 
 test "seven-bag deals each tetromino once before repeating" {
     let g = Game.new(12345)
-    // The queue holds 5; pull the other pieces by spawning through the hold slot.
+    // Active plus the five previews are six distinct pieces of the bag.
     let seen: Vec<u8> = []
     seen.push(g.active.kind)
-    for slot in 0..3u64 { seen.push(preview_kind(g, slot)) }
-    // The first six are distinct and all in 1..=7.
+    for slot in 0..PREVIEW_COUNT { seen.push(preview_kind(g, slot)) }
+    assert seen.len() == 6
     for i in 0..seen.len() {
         assert seen[i] >= 1 && seen[i] <= 7
         for j in (i + 1)..seen.len() {

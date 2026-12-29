@@ -48,6 +48,8 @@ pub fn main() -> u8 {
         if cols.to_u64() < MIN_COLS || rows.to_u64() < MIN_ROWS { pause(mut game) }
         let last_now: u64 = start_now
         let soft = SoftHold.new()
+        let saved_best: u64 = initial_best
+        let last_save: u64 = 0
         let shift = ShiftHold.new()
         let buf: [u8; 4096] = [0; 4096]
         let rev: u64 = 1
@@ -77,6 +79,14 @@ pub fn main() -> u8 {
             } else if game.phase != Phase.Playing {
                 // Paused/over time must never leak into the next advance.
                 last_now = frame_now
+            }
+
+            // Throttled save like the GUI, in every phase, so a killed
+            // terminal keeps the record (at most one 700 ms window behind).
+            if best > saved_best && frame_now >= last_save + 700_000_000 {
+                save_best(best)
+                saved_best = best
+                last_save = frame_now
             }
 
             // 2. Paint only when something changed.
@@ -176,7 +186,7 @@ pub fn main() -> u8 {
             if !running { break }
         }
 
-        if best > initial_best { save_best(best) }
+        if best > saved_best { save_best(best) }
         let closed = terminal.Host.close(move host)
         if closed != 0 { 1 } else { status }
     }

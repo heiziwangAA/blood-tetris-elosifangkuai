@@ -189,11 +189,11 @@ priv fn draw_panel(mut grid: terminal.Grid, game: Game, high: u64) {
         draw_preview(mut grid, PANEL_X, 3, game.hold)
     }
 
-    // Next three pieces.
-    label(mut grid, 6, "接下来")
+    // Next five pieces, two rows each (rows 6..15, divider stays at 16).
+    label(mut grid, 5, "接下来")
     for slot in 0..PREVIEW_COUNT {
         let kind: u8 = preview_kind(game, slot)
-        draw_preview(mut grid, PANEL_X, 7 + slot * 3, kind)
+        draw_preview(mut grid, PANEL_X, 6 + slot * 2, kind)
     }
 
     terminal.hline(mut grid, PANEL_X, 16, PANEL_W, terminal.Border.Single, line)

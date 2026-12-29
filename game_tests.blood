@@ -25,7 +25,8 @@ test "a new game is ready to play" {
     assert board_sum(g) == 0
     assert g.active.kind >= 1 && g.active.kind <= 7
     assert g.active.rot == 0 && g.active.x == 3 && g.active.y == 0
-    assert g.next.len() == 4
+    assert g.next.len() == 6
+    assert preview_kind(g, 4) >= 1 && preview_kind(g, 4) <= 7
     assert preview_kind(g, 0) >= 1 && preview_kind(g, 0) <= 7
     assert preview_kind(g, 2) >= 1 && preview_kind(g, 2) <= 7
     assert preview_kind(g, 99) == 0

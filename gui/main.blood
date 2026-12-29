@@ -167,7 +167,16 @@ pub fn update(mut s: State, msg: Msg, now: u64) {
                 s.saved_best = s.best
                 s.last_save_ns = now
             }
-            if s.started && s.game.phase == tetris.Phase.Playing {
+            if s.started && s.game.phase == tetris.Phase.Playing && s.last_tick_ns > 0 && now > s.last_tick_ns + 1_000_000_000 {
+                // pkg/ui has no window-focus message; a >1 s tick gap means
+                // the window was unfocused/minimized, so pause like the
+                // terminal edition does on focus loss.
+                tetris.pause(mut s.game)
+                tetris.release(mut s.soft)
+                tetris.shift_clear(mut s.shift)
+                flush_save(mut s, now)
+                s.last_tick_ns = now
+            } else if s.started && s.game.phase == tetris.Phase.Playing {
                 let sb: u64 = s.game.score
                 let lb: u64 = s.game.lines
                 let vb: u64 = s.game.level
@@ -735,9 +744,9 @@ priv fn draw_popups(s: State, mut v: ui.View<Msg>, now: u64) {
 priv fn draw_right(s: State, mut v: ui.View<Msg>) {
     let card = card_style(mut v)
     v.col("right_col", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 630.0 }, gap: 12.0 }) { mut v =>
-        v.col("next_card", ui.Box { w: .Fill, h: .Fixed { pt: 300.0 }, style: card, gap: 8.0 }) { mut v =>
-            card_title(mut v, "接下来", "3 个预览")
-            for slot in 0..3u64 {
+        v.col("next_card", ui.Box { w: .Fill, h: .Fixed { pt: 340.0 }, style: card, gap: 6.0 }) { mut v =>
+            card_title(mut v, "接下来", "5 个预览")
+            for slot in 0..tetris.PREVIEW_COUNT {
                 let kind: u8 = tetris.preview_kind(s.game, slot)
                 let accent: bool = slot == 0
                 let well = v.style(ui.Style {
@@ -747,8 +756,8 @@ priv fn draw_right(s: State, mut v: ui.View<Msg>) {
                     border: .Some(if accent { rgba(0x22d3ee, 0.42) } else { rgba(0x94a3b8, 0.10) }),
                     pad: ui.Insets.all(6.0),
                 })
-                v.stack_ix(slot, ui.Box { w: .Fill, h: .Fixed { pt: 76.0 }, style: well }) { mut v =>
-                    v.canvas("next_cv", ui.Size { w: 200.0, h: 64.0 }, { mut c, _t => paint_preview(mut c, kind, 200.0, 64.0) })
+                v.stack_ix(slot, ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, style: well }) { mut v =>
+                    v.canvas("next_cv", ui.Size { w: 200.0, h: 44.0 }, { mut c, _t => paint_preview(mut c, kind, 200.0, 44.0) })
                 }
             }
         }

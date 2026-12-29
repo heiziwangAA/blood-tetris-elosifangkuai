@@ -265,3 +265,12 @@ test "holding left auto-shifts after the first repeat; a tap moves one cell" {
     update(mut s, Msg.Tick, t + 460_000_000)
     assert s.game.active.x == 2
 }
+
+test "a long tick gap auto-pauses like a focus loss" {
+    let t: u64 = 13_000_000_000
+    let s = started(24, 0, t)
+    update(mut s, Msg.Tick, t + 16_000_000)
+    assert s.game.phase == tetris.Phase.Playing
+    update(mut s, Msg.Tick, t + 5_000_000_000)
+    assert s.game.phase == tetris.Phase.Paused
+}

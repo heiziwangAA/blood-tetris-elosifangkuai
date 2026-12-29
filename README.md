@@ -35,7 +35,7 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 - **顶部**：2×2 果冻块徽标、`BLOOD`（珊瑚红）+ `TETRIS`（青色）+「俄罗斯方块」、副标「经典 7-BAG · SRS 旋转踢墙 · 霓虹街机」，右侧是「经典模式」「SRS · 7-BAG」胶囊。
 - **左栏**：「暂存」（空时提示「按 C 暂存」）、「本局数据」（大号得分 + 千分位、最高分、消行、等级胶囊、升级进度条与「再消 N 行升级」）、「操作指南」（键帽 + 动作网格）。
 - **中栏**：4 条 5 行的棋盘带 + 活动块 / 鬼影 / 特效层。26×26 留缝果冻块带渐变高光与暗边，活动块带外发光，鬼影是半透明描边块；消行时有暖白横带、粒子、「本次 +N」金色浮层，升级时有「升级！等级 N」青色浮层。
-- **右栏**：「接下来」3 个预览（第一个高亮）、「游戏」按钮组（主按钮带渐变，旁边有重开与退出），以及规则 / 分数小贴士。
+- **右栏**：「接下来」5 个预览（第一个高亮）、「游戏」按钮组（主按钮带渐变，旁边有重开与退出），以及规则 / 分数小贴士。
 - **遮罩卡**：「准备开始」「已暂停」「游戏结束（含新纪录徽章、本局得分、消行与等级）」三张居中卡片；卡片里和右栏的主按钮状态同步。
 - **背景**：`#060a17 → #0e1328` 的午夜渐变、缓慢呼吸的青色 / 紫色光晕和 16 颗缓慢下落、闪烁的星点，全部用 Canvas 三角形绘制，无图片素材。
 
@@ -56,13 +56,13 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 | `R` | 立即重开 |
 | `Q` / `Ctrl+C` | 退出（终端版）；图形版点「退出游戏」或关闭窗口 |
 
-准备界面还可以用空格开始；终端版失焦或窗口缩小到 64×24 以下会自动暂停（这是终端版的原有行为，图形版不监听窗口失焦）。方向键和 `WASD` 按物理键位识别（Kitty 键盘协议下 Dvorak 等布局也能用）；`X`、`Z`、`C`、`P`、`R`、`Q` 也接受字母本身。
+准备界面还可以用空格开始；终端版失焦或窗口缩小到 64×24 以下会自动暂停；图形版在 Tick 间隔超过 1 秒（失焦/最小化）时自动暂停。方向键和 `WASD` 按物理键位识别（Kitty 键盘协议下 Dvorak 等布局也能用）；`X`、`Z`、`C`、`P`、`R`、`Q` 也接受字母本身。
 
 ## 规则
 
 - 10×20 棋盘，7-bag 随机：每 7 个方块正好是 I、O、T、S、Z、J、L 各一个。
 - 标准 SRS 旋转与踢墙，O 块旋转不位移。
-- 有落点幽灵块、暂存槽（HOLD）和接下来 3 个预览块。
+- 有落点幽灵块、暂存槽（HOLD）和接下来 5 个预览块。
 - 消行得分：1/2/3/4 行 = 100/300/500/800 × 当前等级；每消 10 行升一级。
 - T-Spin（3 角判定，含 Mini）、Back-to-Back 连锁 1.5 倍、Combo 连击（每步 +50×等级）、全清奖励（按消行数 800/1200/1800/2000×等级）。
 - 重力间隔：1 级 800 ms，每级快 70 ms，12 级起封顶 80 ms。按住软降以 20 倍重力下落（每格 +1 分），松开恢复。
@@ -94,10 +94,10 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 | `main.blood` | 终端版事件循环：`terminal.Host` / `terminal.Screen`、重力计时、焦点 / 缩放自动暂停 |
 | `gui/art.blood` | 图形版画师：调色板、果冻块、鬼影、棋盘带、消行闪光 / 粒子、预览、徽标、动态背景 |
 | `gui/main.blood` | 图形版：`State` / `Msg`、纯 `update`、60 Hz `Tick` 调度、`pkg/ui` 布局与全部中文界面、`ui.run` 入口 |
-| `game_tests.blood` | 23 个规则测试（加 `game.blood` 内联 1 个，规则层共 24 个） |
-| `input_tests.blood` | 8 个输入 / 分发测试：方向键、WASD、Dvorak、Ctrl+C、松开事件、`apply_play` |
+| `game_tests.blood` | 42 个规则测试（加 `game.blood` 内联 1 个，规则层共 43 个）：锁延迟、软降、T-Spin/B2B/Combo/全清、缓冲行与 lock-out |
+| `input_tests.blood` | 13 个输入 / 分发测试：方向键、WASD、Dvorak、Ctrl+C、松开事件、`apply_play`、软降/横移按住推断 |
 | `render_tests.blood` | 8 个终端渲染测试：中文标签、宽字符占位、64×24 下 63 列操作栏完整显示 |
-| `gui_tests.blood` | 10 个图形版测试：千分位格式、准备态、重力截止时间、操作分发、暂停冻结、Game Over / 新纪录 / 重开、升级加速、退出保存、消行特效字段、`ui.Scene` + `FakeShell` 无头帧构建 |
+| `gui_tests.blood` | 13 个图形版测试：千分位格式、准备态、帧驱动重力、操作分发、暂停冻结、失焦自动暂停、Game Over / 新纪录 / 重开、升级加速、退出保存、消行特效字段、`ui.Scene` + `FakeShell` 无头帧构建 |
 | `docs/design-research.md` | GitHub 案例调研与设计取舍 |
 | `package.blood` / `package.lock` | 依赖 `terminal` 和 `ui`（`ui` 附带 `abi`、`ui.*` 内核包） |
 
@@ -105,7 +105,7 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 
 ```powershell
 $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
-& $blood test      # 76 tests passed
+& $blood test      # 77 tests passed
 & $blood check     # ok: check
 & $blood lint      # 退出码 0；本项目文件无告警，仅透传外部依赖的 advice
 & $blood build tetris.gui.main -o tetris.exe
