@@ -67,7 +67,7 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 - T-Spin（3 角判定，含 Mini）、Back-to-Back 连锁 1.5 倍、Combo 连击（每步 +50×等级）、全清奖励（按消行数 800/1200/1800/2000×等级）。
 - 重力间隔：1 级 800 ms，每级快 70 ms，12 级起封顶 80 ms。按住软降以 20 倍重力下落（每格 +1 分），松开恢复。
 - 锁延迟：方块落地后有 500 ms 才锁定，期间移动/旋转可重置计时（每块在同一最低行最多重置 15 次，落到更低行恢复次数）；软降到底不会瞬间锁定。
-- 下一个方块在出生点被挡住时游戏结束；顶部两行塞满但未成行时也会正常判负。
+- 下一个方块在出生点被挡住时游戏结束；棋盘上方有 4 行隐藏缓冲，方块可部分锁在缓冲里，整块锁在可见区上方判负（lock-out）。
 - 最高分按 700 ms 节流写入 `tetris-best.txt`，游戏结束 / 暂停 / 重开 / 退出时立即补写；图形版用鼠标关窗口也能保住已记录的分数（最多滞后一个节流窗口）。
 
 ## 设计调研
@@ -105,7 +105,7 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 
 ```powershell
 $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
-& $blood test      # 71 tests passed
+& $blood test      # 76 tests passed
 & $blood check     # ok: check
 & $blood lint      # 退出码 0；本项目文件无告警，仅透传外部依赖的 advice
 & $blood build tetris.gui.main -o tetris.exe

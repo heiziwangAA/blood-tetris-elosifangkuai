@@ -30,7 +30,7 @@ test "the ready state ignores gravity and gameplay keys until Confirm" {
     update(mut s, Msg.Tick, 5_000_000_000)
     assert !s.started && !s.ticking && s.game.phase == tetris.Phase.Playing
     assert s.game.active.x == x0 && s.game.active.y == y0 && s.game.score == 0
-    assert s.game.board.len() == 200
+    assert s.game.board.len() == 240
 
     let t: u64 = 1_000_000_000
     update(mut s, Msg.Confirm, t)
@@ -141,7 +141,7 @@ test "a hard drop that tops out records a new record and Confirm starts a clean 
 
     update(mut s, Msg.Confirm, t + 300_000_000)
     assert s.game.phase == tetris.Phase.Playing && s.game.score == 0 && s.game.lines == 0
-    assert s.game.active.y == 0 && s.game.board.len() == 200
+    assert s.game.active.y == 0 && s.game.board.len() == 240
     assert s.best == old_best && s.record_before == old_best && !s.new_record
     assert s.last_tick_ns == t + 300_000_000
 }
