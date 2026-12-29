@@ -1,8 +1,8 @@
 namespace tetris
 
-priv fn gravity_ns(game: Game) -> u64 {
-    gravity_ms(game) * 1_000_000
-}
+/// Frame cap for one `advance` step, so a stalled terminal cannot teleport
+/// the piece when it wakes up.
+priv const MAX_DT_MS: u64 = 250
 
 priv fn new_game(now: u64) -> Game {
     Game.new(now ^ 0x9E37_79B9_7F4A_7C15)
@@ -46,7 +46,8 @@ pub fn main() -> u8 {
         // A window too small to show the board starts paused so nothing falls
         // unseen while the user is still resizing it.
         if cols.to_u64() < MIN_COLS || rows.to_u64() < MIN_ROWS { pause(mut game) }
-        let next_tick: u64 = start_now + gravity_ns(game)
+        let last_now: u64 = start_now
+        let soft = SoftHold.new()
         let buf: [u8; 4096] = [0; 4096]
         let rev: u64 = 1
         let dirty: bool = true
@@ -54,15 +55,25 @@ pub fn main() -> u8 {
         let status: u8 = 0
 
         while running && host.is_tty() {
-            // 1. Gravity: advance while playing and the next drop is due.
-            if game.phase == Phase.Playing {
-                let now: u64 = host.now()
-                if now >= next_tick {
-                    tick(mut game)
-                    next_tick = now + gravity_ns(game)
-                    if game.score > best { best = game.score }
-                    dirty = true
+            // 1. Time: gravity, held soft drop and the lock delay all run
+            // through `advance` with the real elapsed time.
+            let frame_now: u64 = host.now()
+            if game.phase == Phase.Playing && frame_now > last_now {
+                set_soft_drop(mut game, held(soft, frame_now))
+                let dt_ms: u64 = (frame_now - last_now) / 1_000_000
+                if dt_ms > MAX_DT_MS {
+                    advance(mut game, MAX_DT_MS)
+                    last_now = frame_now
+                } else {
+                    advance(mut game, dt_ms)
+                    // Keep the sub-millisecond remainder for the next frame.
+                    last_now += dt_ms * 1_000_000
                 }
+                if game.score > best { best = game.score }
+                dirty = true
+            } else if game.phase != Phase.Playing {
+                // Paused/over time must never leak into the next advance.
+                last_now = frame_now
             }
 
             // 2. Paint only when something changed.
@@ -77,8 +88,9 @@ pub fn main() -> u8 {
                 dirty = false
             }
 
-            // 3. Wait for input, or for the gravity deadline while playing.
-            let wait_for: u64 = if game.phase == Phase.Playing { next_tick } else { 0 }
+            // 3. Wait for input; while playing, wake every frame so gravity
+            // and the lock delay stay smooth.
+            let wait_for: u64 = if game.phase == Phase.Playing { frame_now + 16_000_000 } else { 0 }
             let deadline = screen.wait_deadline(wait_for)
             let n = host.read(deadline, mut buf)
             if n < 0 { break }
@@ -103,40 +115,40 @@ pub fn main() -> u8 {
                         if !gained && game.phase == Phase.Playing { pause(mut game) }
                     },
                     terminal.Event.Key { .. } => {
+                        if is_soft_release(ev) { release(mut soft) }
                         let cmd = command_for(ev)
                         match cmd {
                             Command.Quit => { running = false },
                             Command.Restart => {
                                 game = new_game(ev_now)
-                                next_tick = ev_now + gravity_ns(game)
+                                release(mut soft)
+                                last_now = ev_now
                             },
                             Command.Pause => {
                                 if game.phase == Phase.Playing {
                                     pause(mut game)
                                 } else if game.phase == Phase.Paused {
                                     resume(mut game)
-                                    next_tick = ev_now + gravity_ns(game)
                                 }
                             },
                             Command.Confirm => {
                                 if game.phase == Phase.Paused {
                                     resume(mut game)
-                                    next_tick = ev_now + gravity_ns(game)
                                 } else if game.phase == Phase.Over {
                                     game = new_game(ev_now)
-                                    next_tick = ev_now + gravity_ns(game)
+                                    release(mut soft)
+                                    last_now = ev_now
                                 }
                             },
                             _ => {
-                                if apply_play(mut game, cmd) {
-                                    // Drops and hold start a fresh gravity beat for
-                                    // the new (or just moved) piece.
-                                    match cmd {
-                                        Command.SoftDrop | Command.HardDrop | Command.Hold => {
-                                            next_tick = ev_now + gravity_ns(game)
-                                        },
-                                        _ => (),
+                                if cmd == Command.SoftDrop {
+                                    // First press: one row. Repeats only keep
+                                    // the held acceleration alive.
+                                    if press(mut soft, ev_now) {
+                                        let _ = apply_play(mut game, cmd)
                                     }
+                                } else {
+                                    let _ = apply_play(mut game, cmd)
                                 }
                             },
                         }

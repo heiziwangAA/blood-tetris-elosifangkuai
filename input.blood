@@ -60,8 +60,7 @@ pub fn command_for(ev: terminal.Event) -> Command {
 
 /// Runs a gameplay command against the game. Returns true when the screen
 /// should repaint. Movement/rotation report whether the piece actually moved;
-/// soft drop, hard drop, and hold report true when they were accepted so the
-/// caller can restart the gravity timer.
+/// soft drop, hard drop, and hold report true when they were accepted.
 pub fn apply_play(mut game: Game, cmd: Command) -> bool {
     if game.phase != Phase.Playing { return false }
     match cmd {
@@ -70,6 +69,9 @@ pub fn apply_play(mut game: Game, cmd: Command) -> bool {
         Command.RotateCw => rotate_cw(mut game),
         Command.RotateCcw => rotate_ccw(mut game),
         Command.SoftDrop => {
+            // One immediate row per first press. Held acceleration is the
+            // front end's SoftHold tracker feeding `set_soft_drop`; repeats
+            // must not come through here or they would double the speed.
             let _ = soft_drop(mut game)
             true
         },
@@ -85,4 +87,57 @@ pub fn apply_play(mut game: Game, cmd: Command) -> bool {
         },
         _ => false,
     }
+}
+
+/// True for a soft-drop key-release report (Kitty protocol). Terminals
+/// without release reports never produce this; front ends then fall back to
+/// a short expiry refreshed by key repeats.
+pub fn is_soft_release(ev: terminal.Event) -> bool {
+    match ev {
+        terminal.Event.Key { code, kind, .. } => {
+            kind == terminal.KEY_RELEASE && (code == terminal.KEY_DOWN || ev.at_us_key('s'))
+        },
+        _ => false,
+    }
+}
+
+/// Soft-drop key tracker shared by both front ends. Neither pkg/ui nor a
+/// plain terminal reports reliable key-up, so "held" is inferred: the first
+/// press drops one row immediately (a tap is exactly one row); a repeat
+/// press inside the arm window switches to held acceleration, refreshed by
+/// further repeats and expiring shortly after the last one. A real release
+/// report (Kitty) clears it at once via `release`.
+pub struct SoftHold {
+    arm_until_ns: u64,
+    held_until_ns: u64,
+}
+
+pub fn SoftHold.new() -> SoftHold {
+    SoftHold { arm_until_ns: 0, held_until_ns: 0 }
+}
+
+/// Registers one soft-drop press/repeat at `now_ns`. Returns true only for
+/// the first press, which the caller turns into one immediate row.
+pub fn press(mut h: SoftHold, now_ns: u64) -> bool {
+    if now_ns < h.held_until_ns {
+        h.held_until_ns = now_ns + 180_000_000
+        return false
+    }
+    if now_ns < h.arm_until_ns {
+        h.arm_until_ns = 0
+        h.held_until_ns = now_ns + 180_000_000
+        return false
+    }
+    // Covers the OS initial-repeat delay (~0.5 s) so holding engages.
+    h.arm_until_ns = now_ns + 600_000_000
+    true
+}
+
+pub fn release(mut h: SoftHold) {
+    h.arm_until_ns = 0
+    h.held_until_ns = 0
+}
+
+pub fn held(h: SoftHold, now_ns: u64) -> bool {
+    now_ns < h.held_until_ns
 }

@@ -101,3 +101,27 @@ test "key releases are ignored so Kitty terminals never double-fire" {
     assert command_for(key('q', 0, terminal.KEY_REPEAT, 'q', Option<u32>.None)) == Command.Quit
     assert command_for(key(terminal.KEY_LEFT, 0, terminal.KEY_REPEAT, terminal.KEY_LEFT, Option<u32>.None)) == Command.Left
 }
+
+test "SoftHold tap, repeat, expiry and release" {
+    let h = SoftHold.new()
+    let t: u64 = 1_000_000_000
+    assert press(mut h, t)
+    assert !held(h, t)
+    // Repeat within the arm window: held, no immediate row.
+    assert !press(mut h, t + 500_000_000)
+    assert held(h, t + 500_000_000)
+    assert !press(mut h, t + 600_000_000)
+    assert held(h, t + 770_000_000)
+    assert !held(h, t + 800_000_000)
+    // After expiry a press is a fresh tap again.
+    assert press(mut h, t + 2_000_000_000)
+    release(mut h)
+    assert !held(h, t + 2_000_000_000)
+    assert press(mut h, t + 2_100_000_000)
+}
+
+test "is_soft_release only matches down-key releases" {
+    assert is_soft_release(key(terminal.KEY_DOWN, 0, terminal.KEY_RELEASE, terminal.KEY_DOWN, Option<u32>.None))
+    assert !is_soft_release(key(terminal.KEY_DOWN, 0, terminal.KEY_PRESS, terminal.KEY_DOWN, Option<u32>.None))
+    assert !is_soft_release(key(terminal.KEY_LEFT, 0, terminal.KEY_RELEASE, terminal.KEY_LEFT, Option<u32>.None))
+}

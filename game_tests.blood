@@ -96,22 +96,86 @@ test "left and right movement stops at walls and at the stack" {
     assert g.active.x == 2
 }
 
-test "soft drop adds one point per row and locks at the floor" {
+test "soft drop adds one point per row and never locks instantly" {
     let g = Game.new(9)
-    let queued: u8 = preview_kind(g, 0)
     g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
     assert soft_drop(mut g)
     assert g.active.y == 1 && g.score == 1
     assert g.phase == Phase.Playing
 
+    // Resting on the floor: soft drop is refused and the piece stays live
+    // until the lock delay runs out.
     g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 18 }
     g.score = 0
     assert !soft_drop(mut g)
-    assert g.score == 0
-    assert board_at(g, 4, 18) == KIND_O && board_at(g, 5, 18) == KIND_O
-    assert board_at(g, 4, 19) == KIND_O && board_at(g, 5, 19) == KIND_O
+    assert g.score == 0 && board_sum(g) == 0
+    assert g.active.kind == KIND_O && g.active.y == 18 && g.phase == Phase.Playing
+}
+
+test "held soft drop falls twenty times faster than gravity and scores per row" {
+    let g = Game.new(91)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
+    set_soft_drop(mut g, true)
+    // Level 1 gravity is 800 ms/row, so held soft drop is 40 ms/row.
+    assert fall_interval_ms(g) == 40
+    advance(mut g, 39)
+    assert g.active.y == 0 && g.score == 0
+    advance(mut g, 1)
+    assert g.active.y == 1 && g.score == 1
+    advance(mut g, 200)
+    assert g.active.y == 6 && g.score == 6
+    set_soft_drop(mut g, false)
+    assert fall_interval_ms(g) == 800
+    advance(mut g, 799)
+    assert g.active.y == 6
+    advance(mut g, 1)
+    assert g.active.y == 7 && g.score == 6
+}
+
+test "lock delay gives a grounded piece half a second before it locks" {
+    let g = Game.new(92)
+    let queued: u8 = preview_kind(g, 0)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 18 }
+    advance(mut g, 499)
+    assert board_sum(g) == 0 && g.active.kind == KIND_O && g.lock_timer_ms == 1
+    advance(mut g, 1)
+    assert board_sum(g) == 4 && g.active.kind == queued && g.active.y == 0
+    assert g.lock_timer_ms == LOCK_DELAY_MS && g.lock_resets == 0
+}
+
+test "moving or rotating while grounded restarts the lock timer up to the cap" {
+    let g = Game.new(93)
+    g.active = Piece { kind: KIND_T, rot: 0, x: 3, y: 18 }
+    advance(mut g, 400)
+    assert g.lock_timer_ms == 100
+    assert move_left(mut g)
+    assert g.lock_timer_ms == LOCK_DELAY_MS && g.lock_resets == 1
+    advance(mut g, 400)
+    assert rotate_cw(mut g)
+    assert g.lock_timer_ms == LOCK_DELAY_MS && g.lock_resets == 2
+    // Exhaust the reset budget: further shifts no longer restart the timer.
+    g.lock_resets = LOCK_RESET_LIMIT
+    advance(mut g, 400)
+    assert move_right(mut g)
+    assert g.lock_timer_ms == 100 && g.lock_resets == LOCK_RESET_LIMIT
+    advance(mut g, 100)
     assert board_sum(g) == 4
-    assert g.active.kind == queued && g.active.y == 0 && g.phase == Phase.Playing
+}
+
+test "reaching a new lowest row restores the lock reset budget" {
+    let g = Game.new(94)
+    // A ledge at row 10: the O rests at y=8, then slides off and falls lower.
+    fill_row(mut g, 10, 0, 5, KIND_Z)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 8 }
+    g.lock_resets = LOCK_RESET_LIMIT
+    advance(mut g, 400)
+    assert move_right(mut g)
+    assert move_right(mut g)
+    assert move_right(mut g)
+    // Now past the ledge; gravity takes it to a new lowest row.
+    advance(mut g, 800)
+    assert g.active.y == 9 && g.lock_resets == 0
+    assert g.lock_timer_ms == LOCK_DELAY_MS
 }
 
 test "hard drop scores two per cell, locks, and leaves the ghost alone" {
@@ -333,14 +397,16 @@ test "pause freezes movement, gravity, and drops until resumed" {
     assert g.active.y == y0 + 1
 }
 
-test "gravity tick locks a resting piece and spawns the next one" {
+test "gravity tick rests a piece without locking; advance locks after the delay" {
     let g = Game.new(52)
     let queued: u8 = preview_kind(g, 0)
     g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 17 }
     tick(mut g)
     assert g.active.y == 18 && g.phase == Phase.Playing && board_sum(g) == 0
     tick(mut g)
-    // At y=18 the O rests on the floor; the next tick locks it.
+    // At y=18 the O rests on the floor; ticks alone never lock it.
+    assert board_sum(g) == 0 && g.active.kind == KIND_O && g.active.y == 18
+    advance(mut g, LOCK_DELAY_MS)
     assert board_sum(g) == 4 && g.active.kind == queued && g.active.y == 0
     assert board_at(g, 4, 18) == KIND_O && board_at(g, 5, 19) == KIND_O
     assert g.score == 0
@@ -427,4 +493,54 @@ test "fits rejects walls, floor, and occupied cells but allows the space above r
     g.board[1 * BOARD_W + 2] = KIND_Z
     assert !fits(g, Piece { kind: KIND_T, rot: 0, x: 2, y: 0 })
     assert fits(g, Piece { kind: KIND_T, rot: 0, x: 2, y: -1 })
+}
+
+test "switching soft drop rescales fall progress instead of granting a row" {
+    let g = Game.new(95)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 0 }
+    advance(mut g, 400)
+    assert g.active.y == 0
+    set_soft_drop(mut g, true)
+    // Half-way through the gravity row = half-way through a soft row (20 ms).
+    advance(mut g, 19)
+    assert g.active.y == 0
+    advance(mut g, 1)
+    assert g.active.y == 1 && g.score == 1
+    // Releasing near the end of a soft row keeps most of the progress.
+    advance(mut g, 39)
+    set_soft_drop(mut g, false)
+    advance(mut g, 19)
+    assert g.active.y == 1
+    advance(mut g, 1)
+    assert g.active.y == 2 && g.score == 1
+}
+
+test "sliding into the ground from the air does not spend lock resets" {
+    let g = Game.new(96)
+    fill_row(mut g, 10, 0, 5, KIND_Z)
+    // O at x=4 (cells in cols 5-6) is airborne beside the ledge (cols 0-4);
+    // sliding left puts a cell over the ledge and grounds it.
+    g.active = Piece { kind: KIND_O, rot: 0, x: 4, y: 8 }
+    assert !is_grounded(g)
+    assert move_left(mut g)
+    assert is_grounded(g)
+    assert g.lock_resets == 0 && g.lock_timer_ms == LOCK_DELAY_MS
+    // A shift that starts grounded does spend budget.
+    advance(mut g, 400)
+    assert move_right(mut g)
+    assert g.lock_resets == 1 && g.lock_timer_ms == LOCK_DELAY_MS
+}
+
+test "advance carries leftover time across a lock to the next piece" {
+    let g = Game.new(97)
+    let queued: u8 = preview_kind(g, 0)
+    g.active = Piece { kind: KIND_O, rot: 0, x: 3, y: 18 }
+    // 500 ms locks the O; the remaining 800 ms is one gravity row for the next.
+    advance(mut g, 1300)
+    assert board_sum(g) == 4
+    assert g.active.kind == queued && g.active.y == 1
+    // Paused and over games ignore advance entirely.
+    pause(mut g)
+    advance(mut g, 5000)
+    assert g.active.y == 1 && board_sum(g) == 4
 }

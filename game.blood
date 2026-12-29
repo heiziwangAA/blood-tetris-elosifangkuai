@@ -5,6 +5,12 @@ namespace tetris
 pub const BOARD_W: u64 = 10
 pub const BOARD_H: u64 = 20
 pub const PREVIEW_COUNT: u64 = 3
+/// How long a grounded piece waits before locking (modern guideline: 0.5 s).
+pub const LOCK_DELAY_MS: u64 = 500
+/// Successful moves/rotations while grounded that may restart the lock timer.
+pub const LOCK_RESET_LIMIT: u64 = 15
+/// Held soft drop falls this many times faster than gravity.
+pub const SOFT_DROP_FACTOR: u64 = 20
 
 /// Piece ids on the board and in the queue. 0 means an empty board cell.
 /// 1=I, 2=O, 3=T, 4=S, 5=Z, 6=J, 7=L.
@@ -51,6 +57,15 @@ pub struct Game {
     pub last_clear: u64,
     /// Bitmask of the board rows removed by the most recent lock (bit y = row y).
     pub last_clear_rows: u32,
+    /// Milliseconds until a grounded piece locks. While airborne after a
+    /// kick/slide off a ledge it keeps its remaining value (anti-stall).
+    pub lock_timer_ms: u64,
+    /// Lock-timer restarts used by the active piece at its lowest row so far.
+    pub lock_resets: u64,
+    /// True while the soft-drop key is held (front ends own the key state).
+    pub soft_held: bool,
+    fall_acc_ms: u64,
+    lowest_y: i64,
 }
 
 /// Starts a fresh game. The same nonzero seed always deals the same pieces.
@@ -74,6 +89,11 @@ pub fn Game.new(seed: u64) -> Game {
         phase: Phase.Playing,
         last_clear: 0,
         last_clear_rows: 0,
+        lock_timer_ms: LOCK_DELAY_MS,
+        lock_resets: 0,
+        soft_held: false,
+        fall_acc_ms: 0,
+        lowest_y: 0,
     }
     fill_queue(mut g)
     spawn_next(mut g)
@@ -133,7 +153,39 @@ priv fn spawn_next(mut g: Game) {
     let kind: u8 = take_front(mut g)
     fill_queue(mut g)
     g.active = Piece { kind, rot: 0, x: 3, y: 0 }
+    reset_piece_timing(mut g)
     if !fits(g, g.active) { g.phase = Phase.Over }
+}
+
+/// Fresh lock-delay / fall-accumulator state for a newly spawned piece.
+/// `soft_held` deliberately survives: holding down through a spawn keeps
+/// soft-dropping the next piece, as in the guideline games.
+priv fn reset_piece_timing(mut g: Game) {
+    g.lock_timer_ms = LOCK_DELAY_MS
+    g.lock_resets = 0
+    g.fall_acc_ms = 0
+    g.lowest_y = g.active.y
+}
+
+/// True when the active piece cannot move one row further down.
+pub fn is_grounded(g: Game) -> bool {
+    !fits(g, Piece { y: g.active.y + 1, ..g.active })
+}
+
+/// After a successful move/rotation: reaching a new lowest row restores the
+/// reset budget; otherwise a grounded piece restarts its lock timer while
+/// budget remains.
+priv fn note_successful_shift(mut g: Game, was_grounded: bool) {
+    if g.active.y > g.lowest_y {
+        g.lowest_y = g.active.y
+        g.lock_resets = 0
+        g.lock_timer_ms = LOCK_DELAY_MS
+    } else if was_grounded && g.lock_resets < LOCK_RESET_LIMIT {
+        // Only shifts that start grounded restart the timer; sliding into
+        // the ground from the air does not spend reset budget.
+        g.lock_resets += 1
+        g.lock_timer_ms = LOCK_DELAY_MS
+    }
 }
 
 /// SRS cell offsets for one rotation of a piece, in (x, y) screen coordinates
@@ -244,28 +296,106 @@ pub fn fits(g: Game, p: Piece) -> bool {
 /// Tries to shift the active piece by (dx, dy). Returns true when it moved.
 pub fn try_move(mut g: Game, dx: i64, dy: i64) -> bool {
     if g.phase != Phase.Playing { return false }
+    let was_grounded: bool = is_grounded(g)
     let cand = Piece { x: g.active.x + dx, y: g.active.y + dy, ..g.active }
     if fits(g, cand) {
         g.active = cand
+        if dy == 0 { note_successful_shift(mut g, was_grounded) }
         true
     } else {
         false
     }
 }
 
+/// Moves the active piece one row down if possible, restoring the lock-reset
+/// budget when it reaches a new lowest row. No scoring, no locking.
+priv fn step_down(mut g: Game) -> bool {
+    if !try_move(mut g, 0, 1) { return false }
+    if g.active.y > g.lowest_y {
+        g.lowest_y = g.active.y
+        g.lock_resets = 0
+        g.lock_timer_ms = LOCK_DELAY_MS
+    }
+    true
+}
+
 pub fn move_left(mut g: Game) -> bool { try_move(mut g, -1, 0) }
 pub fn move_right(mut g: Game) -> bool { try_move(mut g, 1, 0) }
 
-/// Drops one row; when blocked, locks the piece instead. Returns true only
-/// when the piece actually moved down.
+/// Drops one row for one point. When blocked the piece stays put and the
+/// lock delay (see `advance`) decides when it locks; soft drop never locks
+/// instantly. Returns true only when the piece actually moved down.
 pub fn soft_drop(mut g: Game) -> bool {
     if g.phase != Phase.Playing { return false }
-    if try_move(mut g, 0, 1) {
+    if step_down(mut g) {
         g.score += 1
         true
     } else {
-        lock_piece(mut g)
         false
+    }
+}
+
+/// Front ends report the soft-drop key state here; `advance` then falls at
+/// SOFT_DROP_FACTOR times gravity, scoring one point per row.
+pub fn set_soft_drop(mut g: Game, held: bool) {
+    if g.soft_held == held { return }
+    // Rescale the fall accumulator so switching speed keeps the same
+    // progress through the current row instead of granting or stealing time.
+    let old_interval: u64 = fall_interval_ms(g)
+    g.soft_held = held
+    let new_interval: u64 = fall_interval_ms(g)
+    g.fall_acc_ms = g.fall_acc_ms * new_interval / old_interval
+}
+
+/// Milliseconds per row at the current fall speed (gravity, or held soft drop).
+pub fn fall_interval_ms(g: Game) -> u64 {
+    let gravity: u64 = gravity_ms(g)
+    if g.soft_held {
+        let fast: u64 = gravity / SOFT_DROP_FACTOR
+        if fast == 0 { 1 } else { fast }
+    } else {
+        gravity
+    }
+}
+
+/// Advances game time by `dt_ms`: gravity (or held soft drop) pulls the piece
+/// down row by row, and a grounded piece locks once its lock delay runs out.
+/// Front ends call this every frame with the real elapsed time; pausing is
+/// simply not calling it (the phase check also guards). Large steps are
+/// consumed in order, so a lock mid-step hands the remaining time to the
+/// next piece.
+pub fn advance(mut g: Game, dt_ms: u64) {
+    if g.phase != Phase.Playing { return }
+    let remaining: u64 = dt_ms
+    while remaining > 0 && g.phase == Phase.Playing {
+        if is_grounded(g) {
+            // First grounding at a new lowest row (fall, kick or slide)
+            // restores the reset budget before the countdown runs.
+            if g.active.y > g.lowest_y {
+                g.lowest_y = g.active.y
+                g.lock_resets = 0
+                g.lock_timer_ms = LOCK_DELAY_MS
+            }
+            if remaining >= g.lock_timer_ms {
+                remaining -= g.lock_timer_ms
+                lock_piece(mut g)
+            } else {
+                g.lock_timer_ms -= remaining
+                remaining = 0
+            }
+        } else {
+            let interval: u64 = fall_interval_ms(g)
+            // Accumulator may exceed a freshly shortened (soft-drop) interval.
+            let need: u64 = if g.fall_acc_ms >= interval { 0 } else { interval - g.fall_acc_ms }
+            if remaining < need {
+                g.fall_acc_ms += remaining
+                remaining = 0
+            } else {
+                remaining -= need
+                g.fall_acc_ms = 0
+                if step_down(mut g) && g.soft_held { g.score += 1 }
+            }
+        }
     }
 }
 
@@ -278,11 +408,11 @@ pub fn hard_drop(mut g: Game) {
     lock_piece(mut g)
 }
 
-/// One gravity step. Locks and spawns a new piece when the active piece is
-/// resting on the stack or the floor.
+/// One gravity step: moves the piece down one row when it can. A resting
+/// piece does not lock here; `advance` owns the lock-delay countdown.
 pub fn tick(mut g: Game) {
     if g.phase != Phase.Playing { return }
-    if !try_move(mut g, 0, 1) { lock_piece(mut g) }
+    let _ = step_down(mut g)
 }
 
 pub fn rotate_cw(mut g: Game) -> bool { rotate(mut g, 1) }
@@ -290,6 +420,7 @@ pub fn rotate_ccw(mut g: Game) -> bool { rotate(mut g, 3) }
 
 priv fn rotate(mut g: Game, dir: u64) -> bool {
     if g.phase != Phase.Playing { return false }
+    let was_grounded: bool = is_grounded(g)
     let from: u8 = g.active.rot % 4
     let to: u8 = ((from.to_u64() + dir) % 4).to_u8()
     let kicks = kick_offsets(g.active.kind, from, to)
@@ -298,6 +429,8 @@ priv fn rotate(mut g: Game, dir: u64) -> bool {
         let cand = Piece { rot: to, x: g.active.x + k.0, y: g.active.y + k.1, ..g.active }
         if fits(g, cand) {
             g.active = cand
+            // O rotates in place; a no-op rotation must not spend lock resets.
+            if g.active.kind != KIND_O { note_successful_shift(mut g, was_grounded) }
             return true
         }
     }
@@ -316,6 +449,7 @@ pub fn hold_piece(mut g: Game) {
         let held: u8 = g.hold
         g.hold = current
         g.active = Piece { kind: held, rot: 0, x: 3, y: 0 }
+        reset_piece_timing(mut g)
         if !fits(g, g.active) { g.phase = Phase.Over }
     }
     g.can_hold = false

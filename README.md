@@ -48,7 +48,7 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 | `←` / `→`，`A` / `D` | 左右移动 |
 | `↑` / `W` / `X` | 顺时针旋转 |
 | `Z` | 逆时针旋转 |
-| `↓` / `S` | 软降（每格 +1 分） |
+| `↓` / `S` | 按住软降（20 倍重力，每格 +1 分） |
 | `Space`（空格） | 硬降（每格 +2 分） |
 | `C` | 暂存 / 交换暂存块（每个方块落地前一次） |
 | `P` / `Esc` | 暂停 / 继续 |
@@ -64,7 +64,8 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 - 标准 SRS 旋转与踢墙，O 块旋转不位移。
 - 有落点幽灵块、暂存槽（HOLD）和接下来 3 个预览块。
 - 消行得分：1/2/3/4 行 = 100/300/500/800 × 当前等级；每消 10 行升一级。
-- 重力间隔：1 级 800 ms，每级快 70 ms，12 级起封顶 80 ms；软降和硬降会重置重力计时。
+- 重力间隔：1 级 800 ms，每级快 70 ms，12 级起封顶 80 ms。按住软降以 20 倍重力下落（每格 +1 分），松开恢复。
+- 锁延迟：方块落地后有 500 ms 才锁定，期间移动/旋转可重置计时（每块在同一最低行最多重置 15 次，落到更低行恢复次数）；软降到底不会瞬间锁定。
 - 下一个方块在出生点被挡住时游戏结束；顶部两行塞满但未成行时也会正常判负。
 - 最高分按 700 ms 节流写入 `tetris-best.txt`，游戏结束 / 暂停 / 重开 / 退出时立即补写；图形版用鼠标关窗口也能保住已记录的分数（最多滞后一个节流窗口）。
 
@@ -103,7 +104,7 @@ $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 
 ```powershell
 $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
-& $blood test      # 50 tests passed
+& $blood test      # 60 tests passed
 & $blood check     # ok: check
 & $blood lint      # 退出码 0；本项目文件无告警，仅透传外部依赖的 advice
 & $blood build tetris.gui.main -o tetris.exe
